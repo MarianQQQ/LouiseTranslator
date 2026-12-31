@@ -1919,7 +1919,7 @@ mod tests {
 
     #[test]
     fn test_dpapi_roundtrip() {
-        let original_key = "18469c54-7d68-44fd-82c7-a80373cf81b0:fx";
+        let original_key = "00000000-0000-0000-0000-000000000000:fx";
         let encrypted = config::dpapi_encrypt(original_key).expect("encryption succeeds");
         assert!(encrypted.starts_with("dpapi:"));
         assert_ne!(encrypted, original_key);
