@@ -9,6 +9,8 @@ backup_*/
 config.json
 REGRESSION_CHECKLIST.md
 dev.bat
+dev-app.bat
+dev-ui.bat
 tools/
 POT_REFERENCE.md
 .DS_Store

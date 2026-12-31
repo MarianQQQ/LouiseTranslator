@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub close_on_paste: bool,
     pub src_lang: String,
     pub dst_lang: String,
+    /// Deprecated: window always opens near the cursor (Alt+C / Alt+X / tray).
+    /// Kept for backward-compatible deserialization of older config.json files.
     #[serde(default)]
     pub win_x: Option<i32>,
     #[serde(default)]
@@ -40,6 +42,7 @@ pub struct AppConfig {
     pub custom_ocr_shortcut: String,
     #[serde(default = "default_false")]
     pub enable_custom_ocr: bool,
+    /// Legacy fields kept read-only for one-time migration from older config.json files.
     #[serde(default)]
     pub custom_shortcut: String,
     #[serde(default = "default_false")]
@@ -56,9 +59,12 @@ pub struct AppConfig {
     pub deepl_key: String,
     #[serde(default = "default_true")]
     pub use_edge_tts: bool,
+    #[serde(default = "default_ui_font")]
+    pub ui_font: String,
 }
 
 fn default_ui_lang() -> String { "uk".to_string() }
+fn default_ui_font() -> String { "Inter".to_string() }
 fn default_true() -> bool { true }
 fn default_false() -> bool { false }
 fn default_custom_action() -> String { "translate".to_string() }
@@ -94,6 +100,7 @@ impl Default for AppConfig {
             use_deepl: true,
             deepl_key: String::new(),
             use_edge_tts: true,
+            ui_font: default_ui_font(),
         }
     }
 }
@@ -161,32 +168,57 @@ pub fn dpapi_decrypt(encrypted: &str) -> Result<String, String> {
 }
 
 impl AppConfig {
-    pub fn config_path() -> std::path::PathBuf {
-        // 1. If config.json already exists next to the .exe, always use it (Portable mode)
+    /// Returns the writable directory used for config and logs:
+    /// next to the executable in portable mode, or `%APPDATA%\LouiseTranslator` when read-only.
+    pub fn app_data_dir() -> std::path::PathBuf {
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(dir) = exe_path.parent() {
-                let local_path = dir.join("config.json");
-                if local_path.exists() {
-                    return local_path;
+                if dir.join("config.json").exists() {
+                    return dir.to_path_buf();
                 }
 
-                // 2. If not created yet, check if the folder is writable
                 let test_file = dir.join(".write_test");
                 if std::fs::write(&test_file, b"").is_ok() {
                     let _ = std::fs::remove_file(&test_file);
-                    return local_path;
+                    return dir.to_path_buf();
                 }
             }
         }
 
-        // 3. If the .exe folder is write-protected (e.g. Program Files), store in %APPDATA%\LouiseTranslator
         if let Ok(appdata) = std::env::var("APPDATA") {
             let app_dir = std::path::PathBuf::from(appdata).join("LouiseTranslator");
             let _ = std::fs::create_dir_all(&app_dir);
-            return app_dir.join("config.json");
+            return app_dir;
         }
 
-        std::path::PathBuf::from("config.json")
+        std::path::PathBuf::from(".")
+    }
+
+    pub fn config_path() -> std::path::PathBuf {
+        Self::app_data_dir().join("config.json")
+    }
+
+    pub fn log_path(filename: &str) -> std::path::PathBuf {
+        Self::app_data_dir().join(filename)
+    }
+
+    /// Appends a log line while keeping the file bounded (truncates once it exceeds `max_bytes`).
+    pub fn append_bounded_log(filename: &str, line: &str, max_bytes: u64) {
+        use std::io::Write;
+        let path = Self::log_path(filename);
+        let needs_rotate = std::fs::metadata(&path)
+            .map(|m| m.len() > max_bytes)
+            .unwrap_or(false);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true);
+        if needs_rotate {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        if let Ok(mut f) = opts.open(&path) {
+            let _ = writeln!(f, "{}", line);
+        }
     }
 
     pub fn load() -> Self {

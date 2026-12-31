@@ -1,0 +1,241 @@
+import { Palette } from "../theme.slint";
+
+// Unified 30-flag vector SVG set (28x20 viewBox, sharp at any DPI)
+export component FlagBadge inherits Rectangle {
+    in property <string> code: "uk";
+    width: 22px;
+    height: 15px;
+    border-radius: 2.5px;
+    border-width: 1px;
+    border-color: #ffffff28;
+    clip: true;
+
+    pure function flag-image(c: string) -> image {
+        if c == "uk" { return @image-url("../flags/uk.svg"); }
+        if c == "en" { return @image-url("../flags/en.svg"); }
+        if c == "pl" { return @image-url("../flags/pl.svg"); }
+        if c == "de" { return @image-url("../flags/de.svg"); }
+        if c == "fr" { return @image-url("../flags/fr.svg"); }
+        if c == "es" { return @image-url("../flags/es.svg"); }
+        if c == "it" { return @image-url("../flags/it.svg"); }
+        if c == "pt" { return @image-url("../flags/pt.svg"); }
+        if c == "nl" { return @image-url("../flags/nl.svg"); }
+        if c == "cs" { return @image-url("../flags/cs.svg"); }
+        if c == "sk" { return @image-url("../flags/sk.svg"); }
+        if c == "ro" { return @image-url("../flags/ro.svg"); }
+        if c == "hu" { return @image-url("../flags/hu.svg"); }
+        if c == "tr" { return @image-url("../flags/tr.svg"); }
+        if c == "el" { return @image-url("../flags/el.svg"); }
+        if c == "bg" { return @image-url("../flags/bg.svg"); }
+        if c == "sv" { return @image-url("../flags/sv.svg"); }
+        if c == "no" { return @image-url("../flags/no.svg"); }
+        if c == "da" { return @image-url("../flags/da.svg"); }
+        if c == "fi" { return @image-url("../flags/fi.svg"); }
+        if c == "lt" { return @image-url("../flags/lt.svg"); }
+        if c == "lv" { return @image-url("../flags/lv.svg"); }
+        if c == "et" { return @image-url("../flags/et.svg"); }
+        if c == "ja" { return @image-url("../flags/ja.svg"); }
+        if c == "zh" { return @image-url("../flags/zh.svg"); }
+        if c == "ko" { return @image-url("../flags/ko.svg"); }
+        if c == "ar" { return @image-url("../flags/ar.svg"); }
+        if c == "he" { return @image-url("../flags/he.svg"); }
+        if c == "hi" { return @image-url("../flags/hi.svg"); }
+        if c == "ru" { return @image-url("../flags/ru.svg"); }
+        return @image-url("../flags/en.svg");
+    }
+
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.flag-image(root.code);
+        image-fit: cover;
+    }
+}
+
+export component SwapIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 14px; height: 10px;
+    stroke: root.icon-color; stroke-width: 1.4px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 10;
+    MoveTo { x: 1; y: 2.5; } LineTo { x: 13; y: 2.5; } LineTo { x: 9.5; y: 0.4; }
+    MoveTo { x: 13; y: 2.5; } LineTo { x: 9.5; y: 4.6; }
+    MoveTo { x: 13; y: 7.5; } LineTo { x: 1; y: 7.5; } LineTo { x: 4.5; y: 9.6; }
+    MoveTo { x: 1; y: 7.5; } LineTo { x: 4.5; y: 5.4; }
+}
+
+export component ChevronDown inherits Path {
+    in property <color> icon-color: Palette.text-subtle;
+    width: 8px; height: 5px;
+    stroke: root.icon-color; stroke-width: 1.4px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 8; viewbox-height: 5;
+    MoveTo { x: 1; y: 1; } LineTo { x: 4; y: 4; } LineTo { x: 7; y: 1; }
+}
+
+export component CloseIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 9px; height: 9px;
+    stroke: root.icon-color; stroke-width: 1.45px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 10; viewbox-height: 10;
+    MoveTo { x: 1.5; y: 1.5; } LineTo { x: 8.5; y: 8.5; }
+    MoveTo { x: 8.5; y: 1.5; } LineTo { x: 1.5; y: 8.5; }
+}
+
+export component ScanIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 12px; height: 12px;
+    stroke: root.icon-color; stroke-width: 1.35px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+    MoveTo { x: 1; y: 4.5; } LineTo { x: 1; y: 1; } LineTo { x: 4.5; y: 1; }
+    MoveTo { x: 9.5; y: 1; } LineTo { x: 13; y: 1; } LineTo { x: 13; y: 4.5; }
+    MoveTo { x: 13; y: 9.5; } LineTo { x: 13; y: 13; } LineTo { x: 9.5; y: 13; }
+    MoveTo { x: 4.5; y: 13; } LineTo { x: 1; y: 13; } LineTo { x: 1; y: 9.5; }
+    MoveTo { x: 3.5; y: 7; } LineTo { x: 10.5; y: 7; }
+}
+
+export component GearIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 13px; height: 13px;
+    stroke: root.icon-color; stroke-width: 1.25px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
+    MoveTo { x: 8; y: 1; } LineTo { x: 9.5; y: 1; } LineTo { x: 10; y: 3; }
+    LineTo { x: 12; y: 2; } LineTo { x: 13; y: 3; } LineTo { x: 12; y: 5; }
+    LineTo { x: 13.5; y: 6.5; } LineTo { x: 15; y: 6.5; } LineTo { x: 15; y: 9.5; }
+    LineTo { x: 13.5; y: 9.5; } LineTo { x: 12; y: 11; } LineTo { x: 13; y: 13; }
+    LineTo { x: 12; y: 14; } LineTo { x: 10; y: 13; } LineTo { x: 9.5; y: 15; }
+    LineTo { x: 6.5; y: 15; } LineTo { x: 6; y: 13; } LineTo { x: 4; y: 14; }
+    LineTo { x: 3; y: 13; } LineTo { x: 4; y: 11; } LineTo { x: 2.5; y: 9.5; }
+    LineTo { x: 1; y: 9.5; } LineTo { x: 1; y: 6.5; } LineTo { x: 2.5; y: 6.5; }
+    LineTo { x: 4; y: 5; } LineTo { x: 3; y: 3; } LineTo { x: 4; y: 2; }
+    LineTo { x: 6; y: 3; } LineTo { x: 6.5; y: 1; } Close {}
+    MoveTo { x: 8; y: 6; } LineTo { x: 10; y: 8; } LineTo { x: 8; y: 10; } LineTo { x: 6; y: 8; } Close {}
+}
+
+export component SpeakerIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 12px; height: 12px;
+    stroke: root.icon-color; stroke-width: 1.3px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
+    MoveTo { x: 2; y: 5.5; } LineTo { x: 5.5; y: 5.5; } LineTo { x: 9.5; y: 2; }
+    LineTo { x: 9.5; y: 14; } LineTo { x: 5.5; y: 10.5; } LineTo { x: 2; y: 10.5; }
+    Close {}
+    MoveTo { x: 12.2; y: 5.3; } LineTo { x: 13.8; y: 8; } LineTo { x: 12.2; y: 10.7; }
+}
+
+export component StopSquareIcon inherits Rectangle {
+    in property <color> icon-color: Palette.tts-active;
+    width: 8px; height: 8px;
+    background: root.icon-color;
+    border-radius: 1.5px;
+}
+
+export component BoltIcon inherits Path {
+    in property <color> icon-color: Palette.accent;
+    width: 10px; height: 11px;
+    stroke: root.icon-color; stroke-width: 1.35px;
+    fill: root.icon-color;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 14;
+    MoveTo { x: 7; y: 1; } LineTo { x: 2; y: 7.5; } LineTo { x: 5.8; y: 7.5; }
+    LineTo { x: 4.8; y: 13; } LineTo { x: 10; y: 6.2; } LineTo { x: 6.2; y: 6.2; } Close {}
+}
+
+export component WarningIcon inherits Path {
+    in property <color> icon-color: Palette.warn-text;
+    width: 13px; height: 12px;
+    stroke: root.icon-color; stroke-width: 1.35px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+    MoveTo { x: 7; y: 1.5; } LineTo { x: 13; y: 12.5; } LineTo { x: 1; y: 12.5; } Close {}
+    MoveTo { x: 7; y: 5.2; } LineTo { x: 7; y: 8.8; }
+    MoveTo { x: 7; y: 10.5; } LineTo { x: 7; y: 11.1; }
+}
+
+export component CheckIcon inherits Path {
+    in property <color> icon-color: Palette.ok-text;
+    width: 11px; height: 10px;
+    stroke: root.icon-color; stroke-width: 1.6px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 12; viewbox-height: 10;
+    MoveTo { x: 1.2; y: 5.2; } LineTo { x: 4.5; y: 8.4; } LineTo { x: 10.8; y: 1.6; }
+}
+
+export component RefreshIcon inherits Path {
+    in property <color> icon-color: Palette.accent;
+    width: 11px; height: 11px;
+    stroke: root.icon-color; stroke-width: 1.4px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+    MoveTo { x: 11.4; y: 4.4; }
+    ArcTo { radius-x: 4.8; radius-y: 4.8; x: 11.3; y: 9.2; large-arc: true; sweep: false; }
+    MoveTo { x: 11.6; y: 2.0; } LineTo { x: 11.6; y: 5.0; } LineTo { x: 8.6; y: 5.0; }
+}
+
+export component ClockIcon inherits Path {
+    in property <color> icon-color: Palette.accent;
+    width: 11px; height: 11px;
+    stroke: root.icon-color; stroke-width: 1.3px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+    MoveTo { x: 7; y: 1.5; }
+    ArcTo { radius-x: 5.5; radius-y: 5.5; x: 7; y: 12.5; large-arc: false; sweep: true; }
+    ArcTo { radius-x: 5.5; radius-y: 5.5; x: 7; y: 1.5; large-arc: false; sweep: true; }
+    MoveTo { x: 7; y: 4; } LineTo { x: 7; y: 7.2; } LineTo { x: 9.4; y: 8.6; }
+}
+
+export component EyeIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 13px; height: 10px;
+    stroke: root.icon-color; stroke-width: 1.3px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 12;
+    MoveTo { x: 1; y: 6; }
+    QuadraticTo { control-x: 8; control-y: 0; x: 15; y: 6; }
+    QuadraticTo { control-x: 8; control-y: 12; x: 1; y: 6; }
+    MoveTo { x: 8; y: 4; }
+    ArcTo { radius-x: 2; radius-y: 2; x: 8; y: 8; large-arc: false; sweep: true; }
+    ArcTo { radius-x: 2; radius-y: 2; x: 8; y: 4; large-arc: false; sweep: true; }
+}
+
+export component EyeOffIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 13px; height: 11px;
+    stroke: root.icon-color; stroke-width: 1.3px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 13;
+    MoveTo { x: 1; y: 6.5; }
+    QuadraticTo { control-x: 8; control-y: 0.5; x: 15; y: 6.5; }
+    QuadraticTo { control-x: 8; control-y: 12.5; x: 1; y: 6.5; }
+    MoveTo { x: 2.5; y: 11.5; } LineTo { x: 13.5; y: 1.5; }
+}
+
+export component CopyIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 11px; height: 11px;
+    stroke: root.icon-color; stroke-width: 1.25px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+    MoveTo { x: 5; y: 4; } LineTo { x: 12; y: 4; } LineTo { x: 12; y: 12.5; } LineTo { x: 5; y: 12.5; } Close {}
+    MoveTo { x: 2; y: 10; } LineTo { x: 2; y: 1.5; } LineTo { x: 9; y: 1.5; }
+}
+
+export component PasteIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 11px; height: 11px;
+    stroke: root.icon-color; stroke-width: 1.25px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+    MoveTo { x: 3; y: 3; } LineTo { x: 11; y: 3; } LineTo { x: 11; y: 12.5; } LineTo { x: 3; y: 12.5; } Close {}
+    MoveTo { x: 5; y: 1.5; } LineTo { x: 9; y: 1.5; } LineTo { x: 9; y: 4; } LineTo { x: 5; y: 4; } Close {}
+}
+
+export component SelectAllIcon inherits Path {
+    in property <color> icon-color: Palette.text-muted;
+    width: 11px; height: 11px;
+    stroke: root.icon-color; stroke-width: 1.25px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 14;
+    MoveTo { x: 2; y: 2; } LineTo { x: 12; y: 2; } LineTo { x: 12; y: 12; } LineTo { x: 2; y: 12; } Close {}
+    MoveTo { x: 4.5; y: 5.5; } LineTo { x: 9.5; y: 5.5; }
+    MoveTo { x: 4.5; y: 8.5; } LineTo { x: 9.5; y: 8.5; }
+}
+
+export component UndoIcon inherits Path {
+    in property <color> icon-color: Palette.text-secondary;
+    width: 11px; height: 10px;
+    stroke: root.icon-color; stroke-width: 1.35px;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: 14; viewbox-height: 12;
+    MoveTo { x: 5; y: 1.5; } LineTo { x: 1.5; y: 4.8; } LineTo { x: 5; y: 8; }
+    MoveTo { x: 2; y: 4.8; } LineTo { x: 9; y: 4.8; }
+    ArcTo { radius-x: 3.1; radius-y: 3.1; x: 9; y: 11; large-arc: false; sweep: true; }
+    LineTo { x: 6; y: 11; }
+}

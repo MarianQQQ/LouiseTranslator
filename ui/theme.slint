@@ -1,0 +1,91 @@
+import "./fonts/Geist-Regular.ttf";
+import "./fonts/Geist-Medium.ttf";
+import "./fonts/Geist-SemiBold.ttf";
+import "./fonts/GeistMono-Regular.ttf";
+import "./fonts/GeistMono-SemiBold.ttf";
+import "./fonts/GeistMono-Bold.ttf";
+import "./fonts/Inter-Regular.ttf";
+import "./fonts/Inter-Medium.ttf";
+import "./fonts/Inter-SemiBold.ttf";
+import "./fonts/JetBrainsMono-Regular.ttf";
+import "./fonts/JetBrainsMono-SemiBold.ttf";
+import "./fonts/JetBrainsMono-Bold.ttf";
+
+export global Palette {
+    // Surfaces (5 restrained graphite steps, elevation via lightness instead of heavy black glow)
+    out property <color> bg: #101010;
+    out property <color> surface-overlay: #141414;
+    out property <color> surface: #181818;
+    out property <color> surface-raised: #1e1e1e;
+    out property <color> surface-toast: #232328;
+    out property <color> surface-hover: #252525;
+    out property <color> surface-pressed: #131313;
+    out property <color> list-hover: #28282e;
+    out property <color> list-selected: #2f2f37;
+    out property <color> list-selected-hover: #383842;
+    out property <color> confirm-bg: #2e2e34;
+    out property <color> confirm-border: #b8bcc4;
+
+    // Borders
+    out property <color> border: #282828;
+    out property <color> border-strong: #3c3c40;
+    out property <color> border-focus: #f1ffff;
+
+    // Text (all readable pairs tuned to meet WCAG AA >= 4.5:1 on dark graphite surfaces)
+    out property <color> text-primary: #f1ffff;
+    out property <color> text-secondary: #c8c8d0;
+    out property <color> text-muted: #9898a3;
+    out property <color> text-subtle: #898994;
+
+    // Brand accents
+    out property <color> accent: #00c0f0;
+    out property <color> accent-soft: #00c0f022;
+    out property <color> accent-surface: #0e1e26;
+    out property <color> tts-active: #00e5ff;
+    out property <color> tts-bg: #10262b;
+    out property <color> tts-bg-hover: #14363d;
+
+    // Secondary engine accent (muted amber, not garish)
+    out property <color> google: #d9a05b;
+    out property <color> google-surface: #201a12;
+
+    // Muted semantic status colors (low saturation, zero neon acid green)
+    out property <color> ok-bg: #141f1d;
+    out property <color> ok-border: #2b4540;
+    out property <color> ok-text: #9fd6ca;
+
+    out property <color> warn-bg: #211b14;
+    out property <color> warn-border: #523e22;
+    out property <color> warn-text: #e6c086;
+
+    out property <color> err-bg: #211517;
+    out property <color> err-border: #52272e;
+    out property <color> err-text: #e8a0a8;
+
+    out property <color> close-hover: #c93b4b;
+    out property <color> close-pressed: #9e2d3a;
+
+    // Primary inverted button
+    out property <color> pri-bg: #f1ffff;
+    out property <color> pri-hover: #ffffff;
+    out property <color> pri-pressed: #d2e0e0;
+    out property <color> pri-text: #101010;
+}
+
+export global Type {
+    // User-selectable family (4 embedded + 6 Windows 10/11 system fonts, all Cyrillic-complete)
+    in-out property <string> font: "Inter";
+    in-out property <string> font-mono: "Geist Mono";
+    // Strict integer 3-size discipline (eliminates fractional subpixel blur at 100% DPI)
+    out property <length> title: 14px;
+    out property <length> body: 13px;
+    out property <length> ui: 12px;
+}
+
+export global Space {
+    out property <length> page-pad: 14px;
+    out property <length> section-gap: 8px;
+    out property <length> card-pad: 12px;
+    out property <length> card-radius: 8px;
+    out property <length> control-radius: 6px;
+}

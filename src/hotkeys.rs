@@ -4,7 +4,6 @@ use global_hotkey::{
     GlobalHotKeyManager,
 };
 use crate::config::AppConfig;
-use crate::AppWindow;
 
 pub static ALT_X_ID: AtomicU32 = AtomicU32::new(0);
 pub static ALT_S_ID: AtomicU32 = AtomicU32::new(0);
@@ -80,13 +79,60 @@ pub fn parse_custom_hotkey(s: &str) -> Option<HotKey> {
     Some(HotKey::new(m, code))
 }
 
-// Synchronizes active hotkeys with GlobalHotKeyManager
+/// Returns the effective hotkey combo for each of the three actions.
+pub fn effective_combos(cfg: &AppConfig) -> [(&'static str, String); 3] {
+    let tr = if !cfg.custom_translate_shortcut.trim().is_empty() {
+        cfg.custom_translate_shortcut.trim().to_string()
+    } else if cfg.enable_alt_c {
+        "Alt+C".to_string()
+    } else {
+        String::new()
+    };
+    let win = if !cfg.custom_window_shortcut.trim().is_empty() {
+        cfg.custom_window_shortcut.trim().to_string()
+    } else if cfg.enable_alt_x {
+        "Alt+X".to_string()
+    } else {
+        String::new()
+    };
+    let ocr = if !cfg.custom_ocr_shortcut.trim().is_empty() {
+        cfg.custom_ocr_shortcut.trim().to_string()
+    } else if cfg.enable_alt_s {
+        "Alt+S".to_string()
+    } else {
+        String::new()
+    };
+    [("translate", tr), ("window", win), ("ocr", ocr)]
+}
+
+/// Checks whether `candidate` conflicts with another action's active shortcut.
+/// Compares parsed `HotKey` values so layout/casing differences (e.g. `Alt+С` vs `Alt+C`) match.
+pub fn find_shortcut_conflict(
+    cfg: &AppConfig,
+    target_action: &str,
+    candidate: &str,
+) -> Option<(&'static str, String)> {
+    let cand_hk = parse_custom_hotkey(candidate)?;
+    for (action, combo) in effective_combos(cfg) {
+        if action == target_action || combo.is_empty() {
+            continue;
+        }
+        if let Some(other_hk) = parse_custom_hotkey(&combo) {
+            if other_hk.id() == cand_hk.id() {
+                return Some((action, combo));
+            }
+        }
+    }
+    None
+}
+
+/// Synchronizes active hotkeys with `GlobalHotKeyManager`.
+/// Returns any combinations that Windows rejected (occupied by another app).
 pub fn sync_registered_hotkeys(
     manager: &GlobalHotKeyManager,
     registered: &mut Vec<HotKey>,
     cfg: &AppConfig,
-    app_weak: slint::Weak<AppWindow>,
-) {
+) -> Vec<String> {
     ALT_X_ID.store(0, Ordering::Relaxed);
     ALT_S_ID.store(0, Ordering::Relaxed);
     CUSTOM_TRANSLATE_ID.store(0, Ordering::Relaxed);
@@ -99,99 +145,87 @@ pub fn sync_registered_hotkeys(
     }
 
     let mut failed = Vec::new();
+    let mut seen_ids = Vec::new();
 
-    // 1. Selection translation:
-    // If a custom combination is defined, register it instead of Alt+C
+    // 1. Selection translation
     if !cfg.custom_translate_shortcut.trim().is_empty() {
         if let Some(hk) = parse_custom_hotkey(&cfg.custom_translate_shortcut) {
             let id = hk.id();
-            if manager.register(hk).is_ok() {
-                registered.push(hk);
-                CUSTOM_TRANSLATE_ID.store(id, Ordering::Relaxed);
-            } else {
-                failed.push(cfg.custom_translate_shortcut.clone());
+            if !seen_ids.contains(&id) {
+                if manager.register(hk).is_ok() {
+                    registered.push(hk);
+                    CUSTOM_TRANSLATE_ID.store(id, Ordering::Relaxed);
+                    seen_ids.push(id);
+                } else {
+                    failed.push(cfg.custom_translate_shortcut.clone());
+                }
             }
         }
     } else if cfg.enable_alt_c {
-        // Otherwise register default Alt+C (instant selection translation)
         let hk = HotKey::new(Some(Modifiers::ALT), Code::KeyC);
+        let id = hk.id();
         if manager.register(hk).is_ok() {
             registered.push(hk);
+            seen_ids.push(id);
         } else {
             failed.push("Alt+C".to_string());
         }
     }
 
-    // 2. Open / toggle window:
-    // If a custom combination is defined, register it instead of Alt+X
+    // 2. Open / toggle window
     if !cfg.custom_window_shortcut.trim().is_empty() {
         if let Some(hk) = parse_custom_hotkey(&cfg.custom_window_shortcut) {
             let id = hk.id();
-            if manager.register(hk).is_ok() {
-                registered.push(hk);
-                CUSTOM_WINDOW_ID.store(id, Ordering::Relaxed);
-            } else {
-                failed.push(cfg.custom_window_shortcut.clone());
+            if !seen_ids.contains(&id) {
+                if manager.register(hk).is_ok() {
+                    registered.push(hk);
+                    CUSTOM_WINDOW_ID.store(id, Ordering::Relaxed);
+                    seen_ids.push(id);
+                } else {
+                    failed.push(cfg.custom_window_shortcut.clone());
+                }
             }
         }
     } else if cfg.enable_alt_x {
-        // Otherwise register default Alt+X (toggle window)
         let hk = HotKey::new(Some(Modifiers::ALT), Code::KeyX);
         let id = hk.id();
-        if manager.register(hk).is_ok() {
-            registered.push(hk);
-            ALT_X_ID.store(id, Ordering::Relaxed);
-        } else {
-            failed.push("Alt+X".to_string());
+        if !seen_ids.contains(&id) {
+            if manager.register(hk).is_ok() {
+                registered.push(hk);
+                ALT_X_ID.store(id, Ordering::Relaxed);
+                seen_ids.push(id);
+            } else {
+                failed.push("Alt+X".to_string());
+            }
         }
     }
 
-    // 3. Screen OCR:
-    // If a custom combination is defined, register it instead of Alt+S
+    // 3. Screen OCR
     if !cfg.custom_ocr_shortcut.trim().is_empty() {
         if let Some(hk) = parse_custom_hotkey(&cfg.custom_ocr_shortcut) {
             let id = hk.id();
-            if manager.register(hk).is_ok() {
-                registered.push(hk);
-                CUSTOM_OCR_ID.store(id, Ordering::Relaxed);
-            } else {
-                failed.push(cfg.custom_ocr_shortcut.clone());
+            if !seen_ids.contains(&id) {
+                if manager.register(hk).is_ok() {
+                    registered.push(hk);
+                    CUSTOM_OCR_ID.store(id, Ordering::Relaxed);
+                    seen_ids.push(id);
+                } else {
+                    failed.push(cfg.custom_ocr_shortcut.clone());
+                }
             }
         }
     } else if cfg.enable_alt_s {
         let hk = HotKey::new(Some(Modifiers::ALT), Code::KeyS);
         let id = hk.id();
-        if manager.register(hk).is_ok() {
-            registered.push(hk);
-            ALT_S_ID.store(id, Ordering::Relaxed);
-        } else {
-            failed.push("Alt+S".to_string());
-        }
-    }
-
-    // Backward compatibility for legacy custom_shortcut (if new fields are empty)
-    if !cfg.enable_custom_translate && !cfg.enable_custom_window && cfg.enable_custom_shortcut && !cfg.custom_shortcut.trim().is_empty() {
-        if let Some(hk) = parse_custom_hotkey(&cfg.custom_shortcut) {
-            let id = hk.id();
+        if !seen_ids.contains(&id) {
             if manager.register(hk).is_ok() {
                 registered.push(hk);
-                if cfg.custom_action == "toggle_window" {
-                    CUSTOM_WINDOW_ID.store(id, Ordering::Relaxed);
-                } else {
-                    CUSTOM_TRANSLATE_ID.store(id, Ordering::Relaxed);
-                }
+                ALT_S_ID.store(id, Ordering::Relaxed);
             } else {
-                failed.push(cfg.custom_shortcut.clone());
+                failed.push("Alt+S".to_string());
             }
         }
     }
 
-    if !failed.is_empty() {
-        let msg = if cfg.ui_lang == "en" {
-            format!("⚠️ Shortcut {} is occupied by another Windows app. Change it in Settings (⚙).", failed.join(", "))
-        } else {
-            format!("⚠️ Гарячу клавішу {} зайнято іншою програмою (наприклад, драйвером або месенджером). Змініть її у Налаштуваннях (⚙).", failed.join(", "))
-        };
-        crate::show_toast(app_weak, msg, "warning", 7000);
-    }
+    failed
 }

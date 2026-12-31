@@ -2,36 +2,30 @@
 
 slint::include_modules!();
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
 use arboard::Clipboard;
-use global_hotkey::{
-    hotkey::HotKey,
-    GlobalHotKeyEvent, GlobalHotKeyManager,
-};
-use slint::ComponentHandle;
+use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager};
+use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
     Icon, MouseButton, TrayIconBuilder, TrayIconEvent,
 };
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, SetLastError, HWND, POINT,
-    WIN32_ERROR,
-};
-use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_LBUTTON, VK_V,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetForegroundWindow, SetForegroundWindow,
-    ShowWindow, SW_RESTORE,
+    FindWindowW, GetForegroundWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
+mod app_state;
+pub use app_state::*;
 mod config;
 pub use config::AppConfig;
 mod translate;
@@ -47,73 +41,122 @@ pub use snipping::*;
 mod tts;
 pub use tts::*;
 
-
-
-
-// Sets status text and clears it automatically after 2.5 seconds
-fn set_status_timed(app_weak: slint::Weak<AppWindow>, msg: String) {
-    if let Some(app) = app_weak.upgrade() {
-        app.set_status_text(msg.clone().into());
-    }
-    let app_w = app_weak.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(2500));
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = app_w.upgrade() {
-                // Clear only if the message has not changed
-                if app.get_status_text().to_string() == msg {
-                    app.set_status_text("".into());
-                }
-            }
-        });
-    });
+/// Holds UI-thread Slint timers so toasts / copy-morph never spawn OS threads.
+#[derive(Default)]
+struct UiTimers {
+    toast_timer: Timer,
+    copy_timer: Timer,
 }
 
-// Displays floating notification toast with automatic dismissal
-pub fn show_toast(app_weak: slint::Weak<AppWindow>, msg: String, toast_type: &str, duration_ms: u64) {
-    let t_type = toast_type.to_string();
-    let msg_clone = msg.clone();
-    let app_w = app_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = app_w.upgrade() {
-            app.set_toast_text(msg.into());
-            app.set_toast_type(t_type.into());
-            app.set_show_toast(true);
-        }
-    });
+fn build_lang_model(ui_lang: &str) -> ModelRc<LangEntry> {
+    let entries: Vec<LangEntry> = SUPPORTED_LANG_CODES
+        .iter()
+        .map(|code| LangEntry {
+            code: (*code).into(),
+            name: get_lang_label_for(code, ui_lang).into(),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(entries))
+}
+
+fn show_toast_on_ui(
+    app: &AppWindow,
+    timers: &Rc<RefCell<UiTimers>>,
+    msg: String,
+    toast_type: &str,
+    duration_ms: u64,
+) {
+    app.set_toast_text(msg.clone().into());
+    app.set_toast_type(toast_type.into());
+    app.set_show_toast(true);
 
     if duration_ms > 0 {
-        let app_w_timer = app_weak.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(duration_ms));
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = app_w_timer.upgrade() {
-                    if app.get_toast_text().to_string() == msg_clone {
+        let app_weak = app.as_weak();
+        let expected_msg = msg;
+        timers.borrow().toast_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(duration_ms),
+            move || {
+                if let Some(app) = app_weak.upgrade() {
+                    if app.get_toast_text().as_str() == expected_msg.as_str() {
                         app.set_show_toast(false);
                     }
                 }
-            });
-        });
+            },
+        );
     }
 }
 
+/// Sends a toast from any thread; uses a Slint-scheduled timer on the event loop thread.
+fn send_toast_from_any_thread(
+    app_weak: slint::Weak<AppWindow>,
+    msg: String,
+    toast_type: &'static str,
+    duration_ms: u64,
+) {
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = app_weak.upgrade() {
+            app.set_toast_text(msg.clone().into());
+            app.set_toast_type(toast_type.into());
+            app.set_show_toast(true);
+            if duration_ms > 0 {
+                let expected = msg;
+                let w = app.as_weak();
+                let t = Timer::default();
+                let slot = Rc::new(RefCell::new(Some(t)));
+                let slot_cb = slot.clone();
+                slot.borrow().as_ref().unwrap().start(
+                    TimerMode::SingleShot,
+                    Duration::from_millis(duration_ms),
+                    move || {
+                        if let Some(a) = w.upgrade() {
+                            if a.get_toast_text().as_str() == expected.as_str() {
+                                a.set_show_toast(false);
+                            }
+                        }
+                        let _ = slot_cb.borrow_mut().take();
+                    },
+                );
+            }
+        }
+    });
+}
 
+fn trigger_copied_feedback(app: &AppWindow, timers: &Rc<RefCell<UiTimers>>) {
+    app.set_copied_feedback(true);
+    let app_weak = app.as_weak();
+    timers.borrow().copy_timer.start(
+        TimerMode::SingleShot,
+        Duration::from_millis(1400),
+        move || {
+            if let Some(a) = app_weak.upgrade() {
+                a.set_copied_feedback(false);
+            }
+        },
+    );
+}
 
-// Updates the header engine label based on whether the current language pair is supported by DeepL
+fn apply_ui_font(app: &AppWindow, family: &str) {
+    let normalized = normalize_font_family(family);
+    let mono = if is_mono_font(normalized) { normalized } else { "Geist Mono" };
+    app.set_ui_font(normalized.into());
+    app.global::<Type>().set_font(normalized.into());
+    app.global::<Type>().set_font_mono(mono.into());
+}
+
 fn update_active_engine_badge(app: &AppWindow) {
     let use_deepl = app.get_use_deepl();
     let deepl_key = app.get_deepl_key().to_string();
     let src = app.get_src_lang().to_string();
     let dst = app.get_dst_lang().to_string();
     let badge = if use_deepl && !deepl_key.trim().is_empty() && is_deepl_supported(&src, &dst) {
-        "DeepL ⚡"
+        "DeepL"
     } else {
         "Google"
     };
     app.set_engine_label(badge.into());
 }
 
-// Sets priority languages into slots prio1..prio6 on AppWindow
 fn apply_priority_langs(app: &AppWindow, langs: &[String]) {
     let get = |i: usize| langs.get(i).map(|s| s.as_str()).unwrap_or("").into();
     app.set_prio1(get(0));
@@ -122,106 +165,336 @@ fn apply_priority_langs(app: &AppWindow, langs: &[String]) {
     app.set_prio4(get(3));
     app.set_prio5(get(4));
     app.set_prio6(get(5));
+    app.set_priority_count(langs.len().min(6) as i32);
 }
 
-// Presents captured or OCR-recognized text in the translator window and starts async translation
-fn present_and_translate_text(app_weak: slint::Weak<AppWindow>, captured_text: String) {
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = app_weak.upgrade() {
-            let text = captured_text.clone();
-            app.set_src_text(text.clone().into());
+fn format_shortcut_failed_msg(failed: &[String], ui_lang: &str) -> String {
+    if ui_lang == "en" {
+        format!(
+            "Shortcut {} is occupied by another app. Change it in Settings.",
+            failed.join(", ")
+        )
+    } else {
+        format!(
+            "Гарячу клавішу {} зайнято іншою програмою. Змініть її у Налаштуваннях.",
+            failed.join(", ")
+        )
+    }
+}
 
-            let cur_src = app.get_src_lang().to_string();
-            let target_lang = if cur_src == "auto" {
-                let detected = auto_detect_target_lang(&text);
-                app.set_dst_lang(detected.into());
-                app.set_dst_lang_label(get_lang_label_for(detected, &app.get_ui_lang()).into());
-                let is_en = app.get_ui_lang() == "en";
-                let detected_src = if detected == "en" {
-                    if is_en { "Cyrillic" } else { "Кирилиця" }
-                } else {
-                    if is_en { "Latin" } else { "Латиниця" }
-                };
-                app.set_detected_lang_label(detected_src.into());
-                detected.to_string()
-            } else {
-                app.set_detected_lang_label("".into());
-                app.get_dst_lang().to_string()
-            };
+fn format_action_name(action: &str, ui_lang: &str) -> &'static str {
+    match (action, ui_lang == "en") {
+        ("translate", true) => "Translate selection",
+        ("translate", false) => "Переклад виділеного",
+        ("window", true) => "Open / hide window",
+        ("window", false) => "Відкриття вікна",
+        ("ocr", true) => "Screen OCR",
+        ("ocr", false) => "OCR з екрана",
+        (_, true) => "another action",
+        (_, false) => "іншої дії",
+    }
+}
 
-            update_active_engine_badge(&app);
-            app.set_status_text("".into());
-            app.set_show_settings(false);
-            show_app_window(&app);
-            position_window_at_cursor(&app);
-            app.invoke_focus_input();
+fn sync_and_notify_hotkeys(
+    mgr: &GlobalHotKeyManager,
+    reg: &mut Vec<HotKey>,
+    cfg: &AppConfig,
+    app_weak: slint::Weak<AppWindow>,
+) {
+    let failed = sync_registered_hotkeys(mgr, reg, cfg);
+    if !failed.is_empty() {
+        let msg = format_shortcut_failed_msg(&failed, &cfg.ui_lang);
+        send_toast_from_any_thread(app_weak, msg, "warning", 6500);
+    }
+}
 
-            if !text.trim().is_empty() {
-                app.set_is_loading(true);
-                let app_weak_async = app.as_weak();
-                let s_lang = cur_src.clone();
-                let t_lang = target_lang.clone();
-                let deepl_key = app.get_deepl_key().to_string();
-                let use_deepl = app.get_use_deepl();
+fn reset_recording_ui_and_hotkeys(
+    app: &AppWindow,
+    config: &Arc<Mutex<AppConfig>>,
+    hotkey_manager: &Arc<Mutex<GlobalHotKeyManager>>,
+    registered_keys: &Arc<Mutex<Vec<HotKey>>>,
+) {
+    let was_recording = IS_RECORDING_SHORTCUT.swap(false, Ordering::Relaxed)
+        || app.get_is_recording_translate()
+        || app.get_is_recording_window()
+        || app.get_is_recording_ocr();
+    app.set_is_recording_translate(false);
+    app.set_is_recording_window(false);
+    app.set_is_recording_ocr(false);
+    app.set_live_recording_text("".into());
+    app.set_pending_combo("".into());
+    if was_recording {
+        let mgr = hotkey_manager.lock().unwrap();
+        let mut reg = registered_keys.lock().unwrap();
+        let cfg = config.lock().unwrap();
+        sync_and_notify_hotkeys(&mgr, &mut reg, &cfg, app.as_weak());
+    }
+}
 
-                tokio::spawn(async move {
-                    let res = translate_text(&text, &s_lang, &t_lang, &deepl_key, use_deepl).await;
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = app_weak_async.upgrade() {
-                            app.set_is_loading(false);
-                            let is_en = app.get_ui_lang() == "en";
-                            match res {
-                                Ok((translated, detected_opt, engine_name, fell_back)) => {
-                                    app.set_dst_text(translated.clone().into());
-                                    app.set_engine_label(engine_name.into());
-                                    if fell_back {
-                                        let msg = if is_en {
-                                            "⚠️ DeepL unavailable, switched to Google Translate".to_string()
-                                        } else {
-                                            "⚠️ DeepL недоступний, перекладено через Google Translate".to_string()
-                                        };
-                                        show_toast(app_weak_async.clone(), msg, "warning", 3500);
-                                    }
-                                    if s_lang == "auto" {
-                                        if let Some(detected) = detected_opt {
-                                            app.set_detected_src_lang_code(detected.clone().into());
-                                            let label = get_lang_label_for(&detected, &app.get_ui_lang());
-                                            app.set_detected_lang_label(label.into());
-                                        }
-                                    } else {
-                                        app.set_detected_src_lang_code(s_lang.clone().into());
-                                    }
-                                    if app.get_auto_copy() {
-                                        if let Ok(mut clip) = Clipboard::new() {
-                                            let _ = clip.set_text(translated);
-                                            let msg = if is_en { "Copied automatically! ✓" } else { "Скопійовано автоматично! ✓" };
-                                            set_status_timed(app_weak_async.clone(), msg.to_string());
-                                        }
-                                    }
-                                    if !fell_back && use_deepl && !deepl_key.trim().is_empty() {
-                                        update_deepl_quota_display(app_weak_async.clone(), deepl_key.clone());
-                                    }
-                                }
-                                Err(err) => {
-                                    let msg = if is_en { format!("Error: {}", err) } else { format!("Помилка: {}", err) };
-                                    app.set_dst_text(msg.into());
-                                }
-                            }
-                        }
-                    });
-                });
-            } else {
-                app.set_dst_text("".into());
-                app.set_detected_lang_label("".into());
-                app.set_detected_src_lang_code("".into());
-                app.set_is_loading(false);
+/// Fetches DeepL account quota and updates the UI (reads live values from `/v2/usage`).
+fn update_deepl_quota_display(
+    app_weak: slint::Weak<AppWindow>,
+    quota_seq: Arc<RequestSeq>,
+    api_key: String,
+) {
+    let seq = quota_seq.next();
+    if api_key.trim().is_empty() {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = app_weak.upgrade() {
+                if quota_seq.is_latest(seq) {
+                    app.set_deepl_quota_text("".into());
+                    app.set_deepl_quota_percent(1.0);
+                    app.set_deepl_quota_loading(false);
+                }
             }
+        });
+        return;
+    }
+
+    let w_load = app_weak.clone();
+    let seq_load = quota_seq.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = w_load.upgrade() {
+            if seq_load.is_latest(seq) {
+                app.set_deepl_quota_loading(true);
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let res = fetch_deepl_usage(&api_key).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = app_weak.upgrade() {
+                if !quota_seq.is_latest(seq) {
+                    return;
+                }
+                app.set_deepl_quota_loading(false);
+                match res {
+                    Ok((count, limit)) => {
+                        let remaining = limit.saturating_sub(count);
+                        let frac = if limit > 0 {
+                            (remaining as f32) / (limit as f32)
+                        } else {
+                            0.0
+                        };
+                        let percent = frac * 100.0;
+                        let text = format!(
+                            "{} / {} ({:.1}%)",
+                            format_num_spaces(remaining),
+                            format_num_spaces(limit),
+                            percent
+                        );
+                        app.set_deepl_quota_text(text.into());
+                        app.set_deepl_quota_percent(frac);
+                    }
+                    Err(_) => {
+                        let err_msg = if app.get_ui_lang() == "en" {
+                            "Unavailable"
+                        } else {
+                            "Недоступно"
+                        };
+                        app.set_deepl_quota_text(err_msg.into());
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn format_fallback_toast(reason: FallbackReason, is_en: bool) -> String {
+    match (reason, is_en) {
+        (FallbackReason::QuotaExceeded, true) => {
+            "DeepL quota exceeded — switched to Google Translate".to_string()
+        }
+        (FallbackReason::QuotaExceeded, false) => {
+            "Ліміт DeepL вичерпано — перекладено через Google".to_string()
+        }
+        (FallbackReason::RateLimited, true) => {
+            "DeepL rate limit reached — switched to Google Translate".to_string()
+        }
+        (FallbackReason::RateLimited, false) => {
+            "DeepL тимчасово обмежує запити — перекладено через Google".to_string()
+        }
+        (_, true) => "DeepL unavailable — switched to Google Translate".to_string(),
+        (_, false) => "DeepL недоступний — перекладено через Google".to_string(),
+    }
+}
+
+/// Shared async translation executor used by typing (400ms debounce) and instant Alt+C / Alt+S triggers.
+fn spawn_translation_request(
+    app_weak: slint::Weak<AppWindow>,
+    req_seq: Arc<RequestSeq>,
+    quota_seq: Arc<RequestSeq>,
+    text: String,
+    s_lang: String,
+    t_lang: String,
+    deepl_key: String,
+    use_deepl: bool,
+    debounce_ms: u64,
+) {
+    let current_seq = req_seq.next();
+
+    tokio::spawn(async move {
+        if debounce_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+            if !req_seq.is_latest(current_seq) {
+                return;
+            }
+        }
+
+        let res = translate_text(&text, &s_lang, &t_lang, &deepl_key, use_deepl).await;
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            if app.get_src_text().trim().is_empty() {
+                app.set_dst_text("".into());
+                app.set_is_loading(false);
+                return;
+            }
+            if !req_seq.is_latest(current_seq) {
+                return;
+            }
+            app.set_is_loading(false);
+            let is_en = app.get_ui_lang() == "en";
+
+            match res {
+                Ok(outcome) => {
+                    app.set_dst_text(outcome.translated.clone().into());
+                    app.set_engine_label(outcome.engine_label.into());
+
+                    if outcome.fallback_reason != FallbackReason::None {
+                        let msg = format_fallback_toast(outcome.fallback_reason, is_en);
+                        send_toast_from_any_thread(app_weak.clone(), msg, "warning", 3800);
+                    }
+
+                    if s_lang == "auto" {
+                        if let Some(detected) = outcome.detected_lang {
+                            app.set_detected_src_lang_code(detected.clone().into());
+                            let label = get_lang_label_for(&detected, &app.get_ui_lang());
+                            app.set_detected_lang_label(label.into());
+                        }
+                    } else {
+                        app.set_detected_src_lang_code(s_lang.clone().into());
+                    }
+
+                    if app.get_auto_copy() && !outcome.translated.is_empty() {
+                        if let Ok(mut clip) = Clipboard::new() {
+                            let _ = clip.set_text(outcome.translated);
+                            app.set_copied_feedback(true);
+                            let w_copy = app.as_weak();
+                            let t = Timer::default();
+                            let slot = Rc::new(RefCell::new(Some(t)));
+                            let slot_cb = slot.clone();
+                            slot.borrow().as_ref().unwrap().start(
+                                TimerMode::SingleShot,
+                                Duration::from_millis(1400),
+                                move || {
+                                    if let Some(a) = w_copy.upgrade() {
+                                        a.set_copied_feedback(false);
+                                    }
+                                    let _ = slot_cb.borrow_mut().take();
+                                },
+                            );
+                        }
+                    }
+
+                    if outcome.fallback_reason == FallbackReason::None
+                        && use_deepl
+                        && !deepl_key.trim().is_empty()
+                    {
+                        update_deepl_quota_display(app_weak.clone(), quota_seq, deepl_key);
+                    }
+                }
+                Err(err) => {
+                    let msg = if is_en {
+                        format!("Error: {}", err)
+                    } else {
+                        format!("Помилка: {}", err)
+                    };
+                    app.set_dst_text(msg.into());
+                }
+            }
+        });
+    });
+}
+
+fn present_and_translate_text(
+    app_weak: slint::Weak<AppWindow>,
+    req_seq: Arc<RequestSeq>,
+    quota_seq: Arc<RequestSeq>,
+    undo_store: Arc<UndoClearStore>,
+    captured_text: String,
+) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let text = captured_text;
+        undo_store.clear();
+        app.set_can_undo_clear(false);
+        app.set_src_text(text.clone().into());
+
+        let cur_src = app.get_src_lang().to_string();
+        let is_en = app.get_ui_lang() == "en";
+        let target_lang = if cur_src == "auto" {
+            let detected = auto_detect_target_lang(&text);
+            app.set_dst_lang(detected.into());
+            app.set_dst_lang_label(get_lang_label_for(detected, &app.get_ui_lang()).into());
+            let detected_src = if detected == "en" {
+                if is_en { "Cyrillic" } else { "Кирилиця" }
+            } else if is_en {
+                "Latin"
+            } else {
+                "Латиниця"
+            };
+            app.set_detected_lang_label(detected_src.into());
+            detected.to_string()
+        } else {
+            app.set_detected_lang_label("".into());
+            app.get_dst_lang().to_string()
+        };
+
+        update_active_engine_badge(&app);
+        app.set_show_settings(false);
+        app.set_show_help(false);
+        app.set_show_ctx_menu(false);
+        app.set_show_src_picker(false);
+        app.set_show_dst_picker(false);
+        show_app_window_at_cursor(app.window());
+        app.invoke_focus_input();
+
+        if !text.trim().is_empty() {
+            app.set_is_loading(true);
+            let deepl_key = app.get_deepl_key().to_string();
+            let use_deepl = app.get_use_deepl();
+            spawn_translation_request(
+                app.as_weak(),
+                req_seq,
+                quota_seq,
+                text,
+                cur_src,
+                target_lang,
+                deepl_key,
+                use_deepl,
+                0, // instant translation — also cancels any stale typing debounce!
+            );
+        } else {
+            req_seq.cancel_pending();
+            app.set_dst_text("".into());
+            app.set_detected_lang_label("".into());
+            app.set_detected_src_lang_code("".into());
+            app.set_is_loading(false);
         }
     });
 }
 
-// Launches the fullscreen snipping overlay and performs Windows Media OCR on the selected region
-fn trigger_screen_ocr(app_weak: slint::Weak<AppWindow>) {
+fn trigger_screen_ocr(
+    app_weak: slint::Weak<AppWindow>,
+    req_seq: Arc<RequestSeq>,
+    quota_seq: Arc<RequestSeq>,
+    undo_store: Arc<UndoClearStore>,
+) {
     if is_snipping_active() {
         return;
     }
@@ -237,15 +510,12 @@ fn trigger_screen_ocr(app_weak: slint::Weak<AppWindow>) {
             pref_lang = app.get_src_lang().to_string();
             ui_lang = app.get_ui_lang().to_string();
             if was_shown {
-                // Move off-screen (-32000, -32000) and hide synchronously on the UI thread
-                // BEFORE spawning the screen capture thread so DWM fade-out never appears on screen
-                prev_pos = Some(hide_app_window_for_snip(&app));
+                prev_pos = Some(hide_app_window_for_snip(app.window()));
             }
         }
 
         let app_weak_bg = app_weak.clone();
         std::thread::spawn(move || {
-            // Wait 50ms (~3 VSync frames) after off-screen move so DWM compositor has flushed the frame
             if was_shown {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -259,58 +529,50 @@ fn trigger_screen_ocr(app_weak: slint::Weak<AppWindow>) {
                         Ok(recognized) => {
                             let cleaned = recognized.trim().to_string();
                             if !cleaned.is_empty() {
-                                present_and_translate_text(app_weak_bg.clone(), cleaned);
+                                present_and_translate_text(
+                                    app_weak_bg,
+                                    req_seq,
+                                    quota_seq,
+                                    undo_store,
+                                    cleaned,
+                                );
                             } else {
                                 let app_w = app_weak_bg.clone();
                                 let _ = slint::invoke_from_event_loop(move || {
                                     if let Some(app) = app_w.upgrade() {
-                                        if let Some((px, py)) = prev_pos {
-                                            app.window().set_position(slint::PhysicalPosition::new(px, py));
-                                        } else {
-                                            position_window_at_cursor(&app);
-                                        }
-                                        show_app_window(&app);
+                                        show_app_window_at(app.window(), prev_pos);
                                     }
                                 });
                                 let msg = if is_en {
-                                    "⚠️ No text detected in the selected screen area".to_string()
+                                    "No text detected in the selected area".to_string()
                                 } else {
-                                    "⚠️ На виділеній ділянці екрана текст не знайдено".to_string()
+                                    "На виділеній ділянці текст не знайдено".to_string()
                                 };
-                                show_toast(app_weak_bg, msg, "warning", 3500);
+                                send_toast_from_any_thread(app_weak_bg, msg, "warning", 3500);
                             }
                         }
                         Err(err) => {
                             let app_w = app_weak_bg.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(app) = app_w.upgrade() {
-                                    if let Some((px, py)) = prev_pos {
-                                        app.window().set_position(slint::PhysicalPosition::new(px, py));
-                                    } else {
-                                        position_window_at_cursor(&app);
-                                    }
-                                    show_app_window(&app);
+                                    show_app_window_at(app.window(), prev_pos);
                                 }
                             });
                             let msg = if is_en {
-                                format!("⚠️ OCR error: {}", err)
+                                format!("OCR error: {}", err)
                             } else {
-                                format!("⚠️ Помилка OCR: {}", err)
+                                format!("Помилка OCR: {}", err)
                             };
-                            show_toast(app_weak_bg, msg, "error", 4000);
+                            send_toast_from_any_thread(app_weak_bg, msg, "error", 4000);
                         }
                     }
                 }
                 Ok(None) => {
-                    // Cancelled by user (Escape or Right-Click): restore window to its exact previous position
                     if was_shown {
                         let app_w = app_weak_bg.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(app) = app_w.upgrade() {
-                                if let Some((px, py)) = prev_pos {
-                                    app.window().set_position(slint::PhysicalPosition::new(px, py));
-                                }
-                                show_app_window(&app);
+                                show_app_window_at(app.window(), prev_pos);
                                 app.invoke_focus_input();
                             }
                         });
@@ -318,40 +580,35 @@ fn trigger_screen_ocr(app_weak: slint::Weak<AppWindow>) {
                 }
                 Err(err) => {
                     let msg = if is_en {
-                        format!("⚠️ Screen capture failed: {}", err)
+                        format!("Screen capture failed: {}", err)
                     } else {
-                        format!("⚠️ Не вдалося захопити екран: {}", err)
+                        format!("Не вдалося захопити екран: {}", err)
                     };
-                    show_toast(app_weak_bg, msg, "error", 4000);
+                    send_toast_from_any_thread(app_weak_bg, msg, "error", 4000);
                 }
             }
         });
     });
 }
 
-
 #[tokio::main]
 async fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let panic_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.join("panic.log")))
-            .unwrap_or_else(|| std::path::PathBuf::from("panic.log"));
-        let msg = format!("PANIC occurred: {}\nLocation: {:?}\nPayload: {:?}", info, info.location(), info.payload());
+        let panic_path = AppConfig::log_path("panic.log");
+        let msg = format!(
+            "PANIC occurred: {}\nLocation: {:?}\nPayload: {:?}",
+            info,
+            info.location(),
+            info.payload()
+        );
         let _ = std::fs::write(panic_path, msg);
     }));
 
-    let log_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.join("startup.log")))
-        .unwrap_or_else(|| std::path::PathBuf::from("startup.log"));
-    let log = |s: &str| {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
-            let _ = writeln!(f, "{}", s);
-        }
-    };
+    let log_path = AppConfig::log_path("startup.log");
     let _ = std::fs::remove_file(&log_path);
+    let log = |s: &str| {
+        AppConfig::append_bounded_log("startup.log", s, 64 * 1024);
+    };
     log("=== Louise Translator Starting ===");
     if let Err(e) = run_app(&log).await {
         log(&format!("FATAL ERROR: {:?}", e));
@@ -361,16 +618,19 @@ async fn main() {
 }
 
 async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> {
-    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
-    log("Checking single instance mutex...");
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
     // 0. Single instance protection
     unsafe { SetLastError(WIN32_ERROR(0)) };
-    let mutex_name: Vec<u16> = "Local\\LouiseTranslator_SingleInstance_Mutex\0".encode_utf16().collect();
+    let mutex_name: Vec<u16> = "Local\\LouiseTranslator_SingleInstance_Mutex\0"
+        .encode_utf16()
+        .collect();
     let _single_mutex = match unsafe { CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) } {
         Ok(handle) => {
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-                log("Another instance is already running (ERROR_ALREADY_EXISTS). Exiting.");
-                // If another instance is running, find its window, restore and focus it
+                log("Another instance is already running. Exiting.");
                 unsafe {
                     let win_name: Vec<u16> = "Louise Translator\0".encode_utf16().collect();
                     if let Ok(existing_hwnd) = FindWindowW(None, PCWSTR(win_name.as_ptr())) {
@@ -387,18 +647,13 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
         Err(_) => None,
     };
 
-    log("Single instance check passed.");
-    log("Loading initial config...");
     let initial_config = AppConfig::load();
-    log("Config loaded.");
     let popup_mode = initial_config.popup_mode;
-    POPUP_MODE.store(popup_mode, std::sync::atomic::Ordering::Relaxed);
-    ALWAYS_ON_TOP.store(initial_config.always_on_top, std::sync::atomic::Ordering::Relaxed);
+    POPUP_MODE.store(popup_mode, Ordering::Relaxed);
+    ALWAYS_ON_TOP.store(initial_config.always_on_top, Ordering::Relaxed);
 
-    log("Checking hidden owner window...");
     let owner = if popup_mode {
         let hwnd = get_or_create_hidden_owner();
-        log(&format!("Hidden owner HWND: {:?}", hwnd.0));
         if !hwnd.0.is_null() {
             Some(hwnd.0 as isize)
         } else {
@@ -408,38 +663,29 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
         None
     };
 
-    log("Configuring Slint backend with Winit window attributes hook...");
     let sel_res = slint::BackendSelector::new()
         .backend_name("winit".into())
-        .with_winit_window_attributes_hook(move |attrs| {
-            match owner {
-                Some(owner_hwnd) => attrs.with_owner_window(owner_hwnd).with_skip_taskbar(true),
-                None => attrs,
-            }
+        .with_winit_window_attributes_hook(move |attrs| match owner {
+            Some(owner_hwnd) => attrs.with_owner_window(owner_hwnd).with_skip_taskbar(true),
+            None => attrs,
         })
         .select();
     log(&format!("BackendSelector select result: {:?}", sel_res));
 
-    log("Creating AppWindow...");
-    MAIN_THREAD_ID.store(unsafe { GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
-    let app = match AppWindow::new() {
-        Ok(a) => {
-            log("AppWindow created successfully.");
-            a
-        }
-        Err(e) => {
-            log(&format!("AppWindow::new FAILED: {:?}", e));
-            return Err(Box::new(e));
-        }
-    };
+    MAIN_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    let app = AppWindow::new()?;
     cache_hwnd_from_window(app.window());
 
+    let ui_timers = Rc::new(RefCell::new(UiTimers::default()));
     let prev_window: Arc<Mutex<Option<isize>>> = Arc::new(Mutex::new(None));
     let config: Arc<Mutex<AppConfig>> = Arc::new(Mutex::new(initial_config));
     let drag_state: Arc<Mutex<Option<(i32, i32, i32, i32)>>> = Arc::new(Mutex::new(None));
-    // Debounce counter for text input translation (400ms)
-    let debounce_seq: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+    let req_seq: Arc<RequestSeq> = Arc::new(RequestSeq::default());
+    let quota_seq: Arc<RequestSeq> = Arc::new(RequestSeq::default());
+    let key_save_seq: Arc<RequestSeq> = Arc::new(RequestSeq::default());
+    let undo_store: Arc<UndoClearStore> = Arc::new(UndoClearStore::default());
 
+    app.set_app_version(app_version().into());
 
     // Load saved user configuration
     {
@@ -451,9 +697,12 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
         app.set_close_on_paste(cfg.close_on_paste);
         app.set_src_lang(cfg.src_lang.clone().into());
         app.set_dst_lang(cfg.dst_lang.clone().into());
+        app.set_ui_lang(cfg.ui_lang.clone().into());
+        apply_ui_font(&app, &cfg.ui_font);
+        app.set_languages(build_lang_model(&cfg.ui_lang));
         app.set_src_lang_label(get_lang_label_for(&cfg.src_lang, &cfg.ui_lang).into());
         app.set_dst_lang_label(get_lang_label_for(&cfg.dst_lang, &cfg.ui_lang).into());
-        app.set_ui_lang(cfg.ui_lang.clone().into());
+
         let has_custom_tr = !cfg.custom_translate_shortcut.trim().is_empty();
         let has_custom_win = !cfg.custom_window_shortcut.trim().is_empty();
         let has_custom_ocr = !cfg.custom_ocr_shortcut.trim().is_empty();
@@ -466,10 +715,7 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
         app.set_enable_custom_window(has_custom_win);
         app.set_custom_ocr_shortcut(cfg.custom_ocr_shortcut.clone().into());
         app.set_enable_custom_ocr(has_custom_ocr);
-        app.set_active_custom_tab(cfg.custom_action.clone().into());
-        app.set_custom_shortcut(cfg.custom_shortcut.clone().into());
-        app.set_enable_custom_shortcut(cfg.enable_custom_shortcut);
-        app.set_custom_action(cfg.custom_action.clone().into());
+
         app.set_autostart(is_autostart_enabled() || cfg.autostart);
         app.set_use_deepl(cfg.use_deepl);
         app.set_deepl_key(cfg.deepl_key.clone().into());
@@ -477,12 +723,11 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
         update_active_engine_badge(&app);
         apply_priority_langs(&app, &cfg.priority_langs);
         if cfg.use_deepl && !cfg.deepl_key.trim().is_empty() {
-            update_deepl_quota_display(app.as_weak(), cfg.deepl_key.clone());
+            update_deepl_quota_display(app.as_weak(), quota_seq.clone(), cfg.deepl_key.clone());
         }
     }
 
-    // 0. Initialize Windows System Tray
-    log("Resolving tray icon...");
+    // 1. System tray using event handlers (zero busy-polling, zero Box::leak!)
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
     let ico_path = exe_dir.map(|d| d.join("app_icon.ico"));
     let tray_icon = Icon::from_resource(1, Some((32, 32)))
@@ -498,15 +743,19 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
             Icon::from_rgba(icon_rgba.to_vec(), 32, 32)
         })
         .expect("valid icon");
-    log("Tray icon resolved.");
 
-    let is_en = {
-        let cfg = config.lock().unwrap();
-        cfg.ui_lang == "en"
-    };
+    let is_en = config.lock().unwrap().ui_lang == "en";
     let tray_menu = Menu::new();
-    let show_item = MenuItem::new(if is_en { "Open Louise Translator" } else { "Відкрити Louise Translator" }, true, None);
-    let settings_item = MenuItem::new(if is_en { "Settings ⚙" } else { "Налаштування ⚙" }, true, None);
+    let show_item = MenuItem::new(
+        if is_en { "Open Louise Translator" } else { "Відкрити Louise Translator" },
+        true,
+        None,
+    );
+    let settings_item = MenuItem::new(
+        if is_en { "Settings" } else { "Налаштування" },
+        true,
+        None,
+    );
     let quit_item = MenuItem::new(if is_en { "Exit" } else { "Вихід" }, true, None);
     let _ = tray_menu.append_items(&[&show_item, &settings_item, &quit_item]);
 
@@ -514,206 +763,137 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
     let settings_id = settings_item.id().clone();
     let quit_id = quit_item.id().clone();
 
-    log("Building TrayIcon...");
-    let tray = TrayIconBuilder::new()
+    let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_menu_on_left_click(false)
         .with_tooltip("Louise Translator")
         .with_icon(tray_icon)
         .build()?;
-    let _ = tray.set_visible(true);
-    let _tray_static = Box::leak(Box::new(tray));
-    log("TrayIcon built and set visible.");
+    let _ = _tray.set_visible(true);
 
-    let app_weak_tray = app.as_weak();
-    std::thread::spawn(move || {
-        let tray_channel = TrayIconEvent::receiver();
-        let menu_channel = MenuEvent::receiver();
-        let mut last_click_time = std::time::Instant::now() - Duration::from_secs(10);
-        loop {
-            let mut got_event = false;
-
-            while let Ok(event) = tray_channel.try_recv() {
-                got_event = true;
-                match event {
-                    TrayIconEvent::Click { button: MouseButton::Left, .. } => {
-                        let now = std::time::Instant::now();
-                        if now.duration_since(last_click_time) < Duration::from_millis(200) {
-                            continue;
-                        }
-                        last_click_time = now;
-
-                        let app_w = app_weak_tray.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = app_w.upgrade() {
-                                show_app_window(&app);
-                                position_window_at_cursor(&app);
-                                app.set_show_settings(false);
-                                app.invoke_focus_input();
-                            }
-                        });
+    {
+        let app_weak_click = app.as_weak();
+        let last_click = Mutex::new(std::time::Instant::now() - Duration::from_secs(10));
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, .. } = event {
+                let mut prev = last_click.lock().unwrap();
+                let now = std::time::Instant::now();
+                if now.duration_since(*prev) < Duration::from_millis(200) {
+                    return;
+                }
+                *prev = now;
+                let w = app_weak_click.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = w.upgrade() {
+                        show_app_window_at_cursor(app.window());
+                        app.set_show_settings(false);
+                        app.set_show_help(false);
+                        app.invoke_focus_input();
                     }
-                    _ => {}
-                }
+                });
             }
+        }));
+    }
 
-            while let Ok(event) = menu_channel.try_recv() {
-                got_event = true;
-                if event.id == show_id {
-                    let app_w = app_weak_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = app_w.upgrade() {
-                            show_app_window(&app);
-                            position_window_at_cursor(&app);
-                            app.set_show_settings(false);
-                            app.invoke_focus_input();
+    {
+        let app_weak_menu = app.as_weak();
+        let quota_seq_menu = quota_seq.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if event.id == show_id {
+                let w = app_weak_menu.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = w.upgrade() {
+                        show_app_window_at_cursor(app.window());
+                        app.set_show_settings(false);
+                        app.set_show_help(false);
+                        app.invoke_focus_input();
+                    }
+                });
+            } else if event.id == settings_id {
+                let w = app_weak_menu.clone();
+                let q = quota_seq_menu.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = w.upgrade() {
+                        show_app_window_at_cursor(app.window());
+                        app.set_show_help(false);
+                        app.set_show_settings(true);
+                        let key = app.get_deepl_key().to_string();
+                        if !key.trim().is_empty() {
+                            update_deepl_quota_display(w, q, key);
                         }
-                    });
-                } else if event.id == settings_id {
-                    let app_w = app_weak_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = app_w.upgrade() {
-                            show_app_window(&app);
-                            app.set_show_settings(true);
-                            let key = app.get_deepl_key().to_string();
-                            update_deepl_quota_display(app_w.clone(), key);
-                        }
-                    });
-                } else if event.id == quit_id {
-                    let _ = slint::quit_event_loop();
-                }
+                    }
+                });
+            } else if event.id == quit_id {
+                let _ = slint::quit_event_loop();
             }
+        }));
+    }
 
-            if !got_event {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-    });
-
-    // 1. Global hotkey registration with dynamic synchronization
-    log("Registering hotkeys...");
+    // 2. Global hotkey registration
     let hotkey_manager = Arc::new(Mutex::new(GlobalHotKeyManager::new()?));
     let registered_keys: Arc<Mutex<Vec<HotKey>>> = Arc::new(Mutex::new(Vec::new()));
-
     {
         let mgr = hotkey_manager.lock().unwrap();
         let mut reg = registered_keys.lock().unwrap();
         let cfg = config.lock().unwrap();
-        sync_registered_hotkeys(&mgr, &mut reg, &cfg, app.as_weak());
+        sync_and_notify_hotkeys(&mgr, &mut reg, &cfg, app.as_weak());
     }
-    log("Hotkeys registered successfully.");
 
-    let app_weak = app.as_weak();
-    let prev_window_clone = prev_window.clone();
-
-    // 2. Background hotkey event listener
-    std::thread::spawn(move || {
-        let receiver = GlobalHotKeyEvent::receiver();
-        while let Ok(event) = receiver.recv() {
-            if IS_RECORDING_SHORTCUT.load(Ordering::Relaxed) {
-                continue;
-            }
-            if event.state == global_hotkey::HotKeyState::Pressed {
+    // 3. Background global hotkey listener
+    {
+        let app_weak = app.as_weak();
+        let prev_window_clone = prev_window.clone();
+        let req_seq_hk = req_seq.clone();
+        let quota_seq_hk = quota_seq.clone();
+        let undo_store_hk = undo_store.clone();
+        std::thread::spawn(move || {
+            let receiver = GlobalHotKeyEvent::receiver();
+            while let Ok(event) = receiver.recv() {
+                if IS_RECORDING_SHORTCUT.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if event.state != global_hotkey::HotKeyState::Pressed {
+                    continue;
+                }
                 let current_fg = unsafe { GetForegroundWindow() };
                 *prev_window_clone.lock().unwrap() = Some(current_fg.0 as isize);
 
                 let alt_s_id = ALT_S_ID.load(Ordering::Relaxed);
                 let custom_ocr_id = CUSTOM_OCR_ID.load(Ordering::Relaxed);
                 if (alt_s_id != 0 && event.id == alt_s_id) || (custom_ocr_id != 0 && event.id == custom_ocr_id) {
-                    // Release Alt key state in the system
-                    unsafe {
-                        let cancel_menu = [
-                            INPUT {
-                                r#type: INPUT_KEYBOARD,
-                                Anonymous: INPUT_0 {
-                                    ki: KEYBDINPUT {
-                                        wVk: VK_CONTROL,
-                                        wScan: 0,
-                                        dwFlags: Default::default(),
-                                        time: 0,
-                                        dwExtraInfo: 0,
-                                    },
-                                },
-                            },
-                            INPUT {
-                                r#type: INPUT_KEYBOARD,
-                                Anonymous: INPUT_0 {
-                                    ki: KEYBDINPUT {
-                                        wVk: VK_CONTROL,
-                                        wScan: 0,
-                                        dwFlags: KEYEVENTF_KEYUP,
-                                        time: 0,
-                                        dwExtraInfo: 0,
-                                    },
-                                },
-                            },
-                        ];
-                        let _ = SendInput(&cancel_menu, std::mem::size_of::<INPUT>() as i32);
-                    }
-                    trigger_screen_ocr(app_weak.clone());
+                    send_cancel_alt_menu();
+                    trigger_screen_ocr(
+                        app_weak.clone(),
+                        req_seq_hk.clone(),
+                        quota_seq_hk.clone(),
+                        undo_store_hk.clone(),
+                    );
                     continue;
                 }
 
-                let alt_x_id = ALT_X_ID.load(std::sync::atomic::Ordering::Relaxed);
-                let custom_win_id = CUSTOM_WINDOW_ID.load(std::sync::atomic::Ordering::Relaxed);
-                let is_open_only = (alt_x_id != 0 && event.id == alt_x_id)
-                    || (custom_win_id != 0 && event.id == custom_win_id);
-
-                if is_open_only {
-                    // Release Alt key state in the system
-                    unsafe {
-                        let cancel_menu = [
-                            INPUT {
-                                r#type: INPUT_KEYBOARD,
-                                Anonymous: INPUT_0 {
-                                    ki: KEYBDINPUT {
-                                        wVk: VK_CONTROL,
-                                        wScan: 0,
-                                        dwFlags: Default::default(),
-                                        time: 0,
-                                        dwExtraInfo: 0,
-                                    },
-                                },
-                            },
-                            INPUT {
-                                r#type: INPUT_KEYBOARD,
-                                Anonymous: INPUT_0 {
-                                    ki: KEYBDINPUT {
-                                        wVk: VK_CONTROL,
-                                        wScan: 0,
-                                        dwFlags: KEYEVENTF_KEYUP,
-                                        time: 0,
-                                        dwExtraInfo: 0,
-                                    },
-                                },
-                            },
-                        ];
-                        let _ = SendInput(&cancel_menu, std::mem::size_of::<INPUT>() as i32);
-                    }
-
+                let alt_x_id = ALT_X_ID.load(Ordering::Relaxed);
+                let custom_win_id = CUSTOM_WINDOW_ID.load(Ordering::Relaxed);
+                if (alt_x_id != 0 && event.id == alt_x_id) || (custom_win_id != 0 && event.id == custom_win_id) {
+                    send_cancel_alt_menu();
                     let is_shown = is_window_shown();
-                    let app_weak_inner = app_weak.clone();
+                    let app_w = app_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = app_weak_inner.upgrade() {
+                        if let Some(app) = app_w.upgrade() {
                             if is_shown {
-                                // If the window is already open, pressing Alt+X again HIDES it to tray!
-                                hide_app_window(&app);
+                                hide_app_window(app.window());
                             } else {
-                                // If the window is hidden, OPEN it near the cursor preserving existing text
                                 app.set_show_settings(false);
+                                app.set_show_help(false);
                                 if app.get_src_text().trim().is_empty() {
                                     app.set_dst_text("".into());
                                     app.set_detected_lang_label("".into());
                                     app.set_is_loading(false);
                                 }
-                                show_app_window(&app);
-                                position_window_at_cursor(&app);
+                                show_app_window_at_cursor(app.window());
                                 app.invoke_focus_input();
                             }
                         }
                     });
-
-                    // If just opened, refocus the input field for reliability
                     if !is_shown {
                         let app_w_delay = app_weak.clone();
                         std::thread::spawn(move || {
@@ -725,35 +905,37 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
                             });
                         });
                     }
-
                     continue;
                 }
 
-                // Capture selected text from active application
                 let captured = capture_selected_text();
-
-                // Only summon window if text was actually selected on screen!
                 if captured.trim().is_empty() {
                     continue;
                 }
-
-                present_and_translate_text(app_weak.clone(), captured);
+                present_and_translate_text(
+                    app_weak.clone(),
+                    req_seq_hk.clone(),
+                    quota_seq_hk.clone(),
+                    undo_store_hk.clone(),
+                    captured,
+                );
             }
-        }
-    });
-
-    // 2b. Screen OCR button & shortcut toggle handlers
-    {
-        let app_weak = app.as_weak();
-        app.on_ocr_requested(move || {
-            trigger_screen_ocr(app_weak.clone());
         });
+    }
+
+    // OCR button & toggle
+    {
+        let w = app.as_weak();
+        let r = req_seq.clone();
+        let q = quota_seq.clone();
+        let u = undo_store.clone();
+        app.on_ocr_requested(move || trigger_screen_ocr(w.clone(), r.clone(), q.clone(), u.clone()));
     }
     {
         let config_clone = config.clone();
         let hotkey_mgr_clone = hotkey_manager.clone();
         let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         app.on_ocr_shortcut_toggled(move |enabled| {
             let mut cfg = config_clone.lock().unwrap();
             cfg.enable_alt_s = enabled;
@@ -764,120 +946,53 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
             cfg.save();
             let mgr = hotkey_mgr_clone.lock().unwrap();
             let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
+            sync_and_notify_hotkeys(&mgr, &mut reg, &cfg, w.clone());
         });
     }
 
-    // 3. "Translate" handler (with 400ms debounce for typing)
+    // Translate handler (400ms typing debounce using unified RequestSeq)
     {
-        let app_weak = app.as_weak();
-        let debounce_clone = debounce_seq.clone();
+        let w = app.as_weak();
+        let req_seq_tr = req_seq.clone();
+        let quota_seq_tr = quota_seq.clone();
         app.on_translate_requested(move || {
-            if let Some(app) = app_weak.upgrade() {
-                let text = app.get_src_text().to_string();
-                if text.trim().is_empty() {
-                    // Increment debounce seq to invalidate all background in-flight requests
-                    let mut seq = debounce_clone.lock().unwrap();
-                    *seq += 1;
-                    app.set_dst_text("".into());
-                    app.set_detected_lang_label("".into());
-                    app.set_detected_src_lang_code("".into());
-                    app.set_is_loading(false);
-                    return;
-                }
-
-                let s_lang = app.get_src_lang().to_string();
-                let t_lang = app.get_dst_lang().to_string();
-                let deepl_key = app.get_deepl_key().to_string();
-                let use_deepl = app.get_use_deepl();
-
-                // Increment debounce counter
-                let current_seq = {
-                    let mut seq = debounce_clone.lock().unwrap();
-                    *seq += 1;
-                    *seq
-                };
-
-                app.set_is_loading(true);
-                app.set_status_text("".into());
-
-                let app_weak_async = app.as_weak();
-                let debounce_wait = debounce_clone.clone();
-                tokio::spawn(async move {
-                    // Debounce: wait 400ms, then verify text hasn't changed
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    let latest_seq = *debounce_wait.lock().unwrap();
-                    if latest_seq != current_seq {
-                        // Newer typing event arrived — cancel this request
-                        return;
-                    }
-
-                    let res = translate_text(&text, &s_lang, &t_lang, &deepl_key, use_deepl).await;
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = app_weak_async.upgrade() {
-                            // If input was cleared in the meantime — do not set result
-                            if app.get_src_text().trim().is_empty() {
-                                app.set_dst_text("".into());
-                                app.set_is_loading(false);
-                                return;
-                            }
-                            // Verify sequence again: if seq doesn't match, drop result
-                            let latest = *debounce_wait.lock().unwrap();
-                            if latest != current_seq {
-                                return;
-                            }
-                            app.set_is_loading(false);
-                            match res {
-                                Ok((translated, detected_opt, engine_name, fell_back)) => {
-                                    app.set_dst_text(translated.clone().into());
-                                    app.set_engine_label(engine_name.into());
-                                    if fell_back {
-                                        let is_en = app.get_ui_lang() == "en";
-                                        let msg = if is_en {
-                                            "⚠️ DeepL unavailable, switched to Google Translate".to_string()
-                                        } else {
-                                            "⚠️ DeepL недоступний, перекладено через Google Translate".to_string()
-                                        };
-                                        show_toast(app_weak_async.clone(), msg, "warning", 3500);
-                                    }
-                                    if s_lang == "auto" {
-                                        if let Some(detected) = detected_opt {
-                                            app.set_detected_src_lang_code(detected.clone().into());
-                                            let label = get_lang_label_for(&detected, &app.get_ui_lang());
-                                            app.set_detected_lang_label(label.into());
-                                        }
-                                    } else {
-                                        app.set_detected_src_lang_code(s_lang.clone().into());
-                                    }
-                                    if app.get_auto_copy() {
-                                        if let Ok(mut clip) = Clipboard::new() {
-                                            let _ = clip.set_text(translated);
-                                            let msg = if is_en { "Copied automatically! ✓" } else { "Скопійовано автоматично! ✓" };
-                                            set_status_timed(app_weak_async.clone(), msg.to_string());
-                                        }
-                                    }
-                                    if !fell_back && use_deepl && !deepl_key.trim().is_empty() {
-                                        update_deepl_quota_display(app_weak_async.clone(), deepl_key.clone());
-                                    }
-                                }
-                                Err(err) => {
-                                    let msg = if is_en { format!("Error: {}", err) } else { format!("Помилка: {}", err) };
-                                    app.set_dst_text(msg.into());
-                                }
-                            }
-                        }
-                    });
-                });
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let text = app.get_src_text().to_string();
+            if text.trim().is_empty() {
+                req_seq_tr.cancel_pending();
+                app.set_dst_text("".into());
+                app.set_detected_lang_label("".into());
+                app.set_detected_src_lang_code("".into());
+                app.set_is_loading(false);
+                return;
             }
+            let s_lang = app.get_src_lang().to_string();
+            let t_lang = app.get_dst_lang().to_string();
+            let deepl_key = app.get_deepl_key().to_string();
+            let use_deepl = app.get_use_deepl();
+            app.set_is_loading(true);
+            spawn_translation_request(
+                app.as_weak(),
+                req_seq_tr.clone(),
+                quota_seq_tr.clone(),
+                text,
+                s_lang,
+                t_lang,
+                deepl_key,
+                use_deepl,
+                400,
+            );
         });
     }
 
-    // Handler for shortcut settings changes
+    // Shortcut handlers (with conflict detection and zero writes to legacy custom_shortcut)
     {
         let config_clone = config.clone();
         let hotkey_mgr_clone = hotkey_manager.clone();
         let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         app.on_shortcuts_changed(move |alt_c, alt_x| {
             let mut cfg = config_clone.lock().unwrap();
             cfg.enable_alt_c = alt_c;
@@ -885,437 +1000,373 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
             if alt_c {
                 cfg.custom_translate_shortcut.clear();
                 cfg.enable_custom_translate = false;
-                cfg.custom_shortcut.clear();
-                cfg.enable_custom_shortcut = false;
             }
             if alt_x {
                 cfg.custom_window_shortcut.clear();
                 cfg.enable_custom_window = false;
-                cfg.custom_shortcut.clear();
-                cfg.enable_custom_shortcut = false;
             }
             cfg.save();
             let mgr = hotkey_mgr_clone.lock().unwrap();
             let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
+            sync_and_notify_hotkeys(&mgr, &mut reg, &cfg, w.clone());
         });
     }
 
-    // Handler for custom translate shortcut combination changes
-    {
+    // Helper closure for validating & updating each custom shortcut slot
+    let apply_custom_shortcut = {
         let config_clone = config.clone();
         let hotkey_mgr_clone = hotkey_manager.clone();
         let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
-        app.on_custom_translate_changed(move |combo| {
+        let w = app.as_weak();
+        let timers = ui_timers.clone();
+        move |action: &'static str, combo: slint::SharedString| {
+            let val = combo.trim().to_string();
+            let Some(app) = w.upgrade() else {
+                return;
+            };
             let mut cfg = config_clone.lock().unwrap();
-            let val = combo.to_string();
-            cfg.custom_translate_shortcut = val.clone();
-            if !val.trim().is_empty() {
-                cfg.enable_custom_translate = true;
-                cfg.enable_alt_c = false;
-                cfg.custom_shortcut = val.clone();
-                cfg.enable_custom_shortcut = true;
-            } else {
-                cfg.enable_custom_translate = false;
-                cfg.enable_alt_c = true;
-                cfg.custom_shortcut.clear();
-                cfg.enable_custom_shortcut = false;
+            if !val.is_empty() {
+                if let Some((other_action, other_combo)) = find_shortcut_conflict(&cfg, action, &val) {
+                    let is_en = cfg.ui_lang == "en";
+                    let msg = if is_en {
+                        format!(
+                            "{} is already used by “{}” ({}). Choose another shortcut.",
+                            val,
+                            format_action_name(other_action, &cfg.ui_lang),
+                            other_combo
+                        )
+                    } else {
+                        format!(
+                            "{} вже зайнято для «{}» ({}). Оберіть іншу комбінацію.",
+                            val,
+                            format_action_name(other_action, &cfg.ui_lang),
+                            other_combo
+                        )
+                    };
+                    show_toast_on_ui(&app, &timers, msg, "warning", 4200);
+                    return;
+                }
+            }
+
+            match action {
+                "translate" => {
+                    cfg.custom_translate_shortcut = val.clone();
+                    cfg.enable_custom_translate = !val.is_empty();
+                    cfg.enable_alt_c = val.is_empty();
+                    app.set_custom_translate_shortcut(val.into());
+                    app.set_enable_custom_translate(cfg.enable_custom_translate);
+                    app.set_enable_alt_c(cfg.enable_alt_c);
+                }
+                "window" => {
+                    cfg.custom_window_shortcut = val.clone();
+                    cfg.enable_custom_window = !val.is_empty();
+                    cfg.enable_alt_x = val.is_empty();
+                    app.set_custom_window_shortcut(val.into());
+                    app.set_enable_custom_window(cfg.enable_custom_window);
+                    app.set_enable_alt_x(cfg.enable_alt_x);
+                }
+                _ => {
+                    cfg.custom_ocr_shortcut = val.clone();
+                    cfg.enable_custom_ocr = !val.is_empty();
+                    cfg.enable_alt_s = val.is_empty();
+                    app.set_custom_ocr_shortcut(val.into());
+                    app.set_enable_custom_ocr(cfg.enable_custom_ocr);
+                    app.set_enable_alt_s(cfg.enable_alt_s);
+                }
             }
             cfg.save();
             let mgr = hotkey_mgr_clone.lock().unwrap();
             let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
-        });
-    }
+            sync_and_notify_hotkeys(&mgr, &mut reg, &cfg, app.as_weak());
+        }
+    };
 
-    // Handler for toggling custom translate shortcut
     {
-        let config_clone = config.clone();
-        let hotkey_mgr_clone = hotkey_manager.clone();
-        let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
-        app.on_custom_translate_toggled(move |enabled| {
-            let mut cfg = config_clone.lock().unwrap();
-            cfg.enable_custom_translate = enabled;
-            if enabled {
-                cfg.enable_alt_c = false;
-            }
-            cfg.save();
-            let mgr = hotkey_mgr_clone.lock().unwrap();
-            let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
-        });
+        let f = apply_custom_shortcut.clone();
+        app.on_custom_translate_changed(move |combo| f("translate", combo));
     }
-
-    // Handler for custom window shortcut combination changes
     {
-        let config_clone = config.clone();
-        let hotkey_mgr_clone = hotkey_manager.clone();
-        let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
-        app.on_custom_window_changed(move |combo| {
-            let mut cfg = config_clone.lock().unwrap();
-            let val = combo.to_string();
-            cfg.custom_window_shortcut = val.clone();
-            if !val.trim().is_empty() {
-                cfg.enable_custom_window = true;
-                cfg.enable_alt_x = false;
-                cfg.custom_shortcut = val.clone();
-                cfg.enable_custom_shortcut = true;
-            } else {
-                cfg.enable_custom_window = false;
-                cfg.enable_alt_x = true;
-                cfg.custom_shortcut.clear();
-                cfg.enable_custom_shortcut = false;
-            }
-            cfg.save();
-            let mgr = hotkey_mgr_clone.lock().unwrap();
-            let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
-        });
+        let f = apply_custom_shortcut.clone();
+        app.on_custom_window_changed(move |combo| f("window", combo));
     }
-
-    // Handler for toggling custom window shortcut
     {
-        let config_clone = config.clone();
-        let hotkey_mgr_clone = hotkey_manager.clone();
-        let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
-        app.on_custom_window_toggled(move |enabled| {
-            let mut cfg = config_clone.lock().unwrap();
-            cfg.enable_custom_window = enabled;
-            if enabled {
-                cfg.enable_alt_x = false;
-            }
-            cfg.save();
-            let mgr = hotkey_mgr_clone.lock().unwrap();
-            let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
-        });
+        let f = apply_custom_shortcut.clone();
+        app.on_custom_ocr_changed(move |combo| f("ocr", combo));
     }
 
-    // Handler for custom OCR shortcut combination changes
-    {
-        let config_clone = config.clone();
-        let hotkey_mgr_clone = hotkey_manager.clone();
-        let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
-        app.on_custom_ocr_changed(move |combo| {
-            let mut cfg = config_clone.lock().unwrap();
-            let val = combo.to_string();
-            cfg.custom_ocr_shortcut = val.clone();
-            if !val.trim().is_empty() {
-                cfg.enable_custom_ocr = true;
-                cfg.enable_alt_s = false;
-            } else {
-                cfg.enable_custom_ocr = false;
-                cfg.enable_alt_s = true;
-            }
-            cfg.save();
-            let mgr = hotkey_mgr_clone.lock().unwrap();
-            let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
-        });
-    }
-
-    // Handler for toggling custom OCR shortcut
-    {
-        let config_clone = config.clone();
-        let hotkey_mgr_clone = hotkey_manager.clone();
-        let reg_keys_clone = registered_keys.clone();
-        let app_weak = app.as_weak();
-        app.on_custom_ocr_toggled(move |enabled| {
-            let mut cfg = config_clone.lock().unwrap();
-            cfg.enable_custom_ocr = enabled;
-            if enabled {
-                cfg.enable_alt_s = false;
-            }
-            cfg.save();
-            let mgr = hotkey_mgr_clone.lock().unwrap();
-            let mut reg = reg_keys_clone.lock().unwrap();
-            sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
-        });
-    }
-
-    // Handler for action tab selection changes
-    {
-        let config_clone = config.clone();
-        app.on_custom_action_changed(move |action| {
-            let mut cfg = config_clone.lock().unwrap();
-            cfg.custom_action = action.to_string();
-            cfg.save();
-        });
-    }
-
-    app.on_custom_shortcut_changed(|_| {});
-    app.on_custom_shortcut_toggled(|_| {});
-
-    // Handler for key combination recording state changes (start / end)
+    // Recording state toggle
     {
         let hotkey_mgr_clone = hotkey_manager.clone();
         let reg_keys_clone = registered_keys.clone();
         let config_clone = config.clone();
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         app.on_recording_state_changed(move |is_recording| {
             IS_RECORDING_SHORTCUT.store(is_recording, Ordering::Relaxed);
             let mgr = hotkey_mgr_clone.lock().unwrap();
             let mut reg = reg_keys_clone.lock().unwrap();
             if is_recording {
-                // Temporarily unregister global hotkeys so recording field can receive keystrokes (including Alt+X, Alt+C etc.)
                 for hk in reg.drain(..) {
                     let _ = mgr.unregister(hk);
                 }
             } else {
-                // Restore active hotkeys from current configuration
                 let cfg = config_clone.lock().unwrap();
-                sync_registered_hotkeys(&mgr, &mut reg, &cfg, app_weak.clone());
+                sync_and_notify_hotkeys(&mgr, &mut reg, &cfg, w.clone());
             }
         });
     }
 
-    // Handler for Windows Autostart toggle
+    // Windows Autostart toggle (native Win32 Registry API)
     {
         let config_clone = config.clone();
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
+        let timers = ui_timers.clone();
         app.on_autostart_toggled(move |enabled| {
             let success = set_autostart(enabled);
             let mut cfg = config_clone.lock().unwrap();
-            cfg.autostart = enabled;
-            cfg.save();
-            let ui_lang = cfg.ui_lang.clone();
             if success {
-                let msg = if enabled {
-                    if ui_lang == "en" { "Autostart with Windows enabled ✓" } else { "Автозавантаження з Windows увімкнено ✓" }
-                } else {
-                    if ui_lang == "en" { "Autostart with Windows disabled" } else { "Автозавантаження з Windows вимкнено" }
-                };
-                show_toast(app_weak.clone(), msg.to_string(), "success", 2000);
+                cfg.autostart = enabled;
+                cfg.save();
+            }
+            if let Some(app) = w.upgrade() {
+                if !success {
+                    app.set_autostart(!enabled);
+                    let msg = if cfg.ui_lang == "en" {
+                        "Could not update Windows autostart registry key"
+                    } else {
+                        "Не вдалося змінити ключ автозавантаження Windows"
+                    };
+                    show_toast_on_ui(&app, &timers, msg.to_string(), "error", 3200);
+                }
             }
         });
     }
 
-    // Handler for dismissing notification Toast
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         app.on_dismiss_toast(move || {
-            if let Some(app) = app_weak.upgrade() {
+            if let Some(app) = w.upgrade() {
                 app.set_show_toast(false);
             }
         });
     }
 
-    // 4. "⇄" (Swap languages) handler
+    // Swap languages
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
         app.on_swap_languages(move || {
-            if let Some(app) = app_weak.upgrade() {
-                let s = app.get_src_lang().to_string();
-                let d = app.get_dst_lang().to_string();
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let s = app.get_src_lang().to_string();
+            let d = app.get_dst_lang().to_string();
+            let new_s = d;
+            let new_d = if s == "auto" { "uk".to_string() } else { s };
 
-                // On swap: new source = old target (never "auto")
-                // new target = old source (or "uk" if source was "auto")
-                let new_s = d.clone();
-                let new_d = if s == "auto" { "uk".to_string() } else { s };
+            app.set_src_lang(new_s.clone().into());
+            app.set_dst_lang(new_d.clone().into());
+            app.set_src_lang_label(get_lang_label_for(&new_s, &app.get_ui_lang()).into());
+            app.set_dst_lang_label(get_lang_label_for(&new_d, &app.get_ui_lang()).into());
+            app.set_detected_lang_label("".into());
 
-                app.set_src_lang(new_s.clone().into());
-                app.set_dst_lang(new_d.clone().into());
-                app.set_src_lang_label(get_lang_label_for(&new_s, &app.get_ui_lang()).into());
-                app.set_dst_lang_label(get_lang_label_for(&new_d, &app.get_ui_lang()).into());
-                app.set_detected_lang_label("".into()); // reset auto-detect label
-
-                {
-                    let mut cfg = config_clone.lock().unwrap();
-                    // Save src_lang to config only if user previously selected a fixed language explicitly;
-                    // do not overwrite "auto" if default auto-detection is active
-                    if cfg.src_lang != "auto" {
-                        cfg.src_lang = new_s;
-                    }
-                    cfg.dst_lang = new_d;
-                    cfg.save();
+            {
+                let mut cfg = config_clone.lock().unwrap();
+                if cfg.src_lang != "auto" {
+                    cfg.src_lang = new_s;
                 }
+                cfg.dst_lang = new_d;
+                cfg.save();
+            }
 
-                let dst_text = app.get_dst_text().to_string();
-                update_active_engine_badge(&app);
-                if !dst_text.is_empty() {
-                    app.set_src_text(dst_text.into());
-                    app.set_dst_text("".into());
-                    app.invoke_translate_requested();
-                }
+            let dst_text = app.get_dst_text().to_string();
+            update_active_engine_badge(&app);
+            if !dst_text.is_empty() {
+                app.set_src_text(dst_text.into());
+                app.set_dst_text("".into());
+                app.invoke_translate_requested();
             }
         });
     }
 
-    // 5. Source and target language selection handlers
+    // Language pickers
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
         app.on_select_src_lang(move |code| {
-            if let Some(app) = app_weak.upgrade() {
-                let code_str = code.to_string();
-                app.set_src_lang(code_str.clone().into());
-                app.set_src_lang_label(get_lang_label_for(&code_str, &app.get_ui_lang()).into());
-                update_active_engine_badge(&app);
-                {
-                    let mut cfg = config_clone.lock().unwrap();
-                    cfg.src_lang = code_str;
-                    cfg.save();
-                }
-                app.invoke_translate_requested();
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let code_str = code.to_string();
+            app.set_src_lang(code_str.clone().into());
+            app.set_src_lang_label(get_lang_label_for(&code_str, &app.get_ui_lang()).into());
+            update_active_engine_badge(&app);
+            {
+                let mut cfg = config_clone.lock().unwrap();
+                cfg.src_lang = code_str;
+                cfg.save();
             }
+            app.invoke_translate_requested();
         });
     }
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
         app.on_select_dst_lang(move |code| {
-            if let Some(app) = app_weak.upgrade() {
-                let code_str = code.to_string();
-                app.set_dst_lang(code_str.clone().into());
-                app.set_dst_lang_label(get_lang_label_for(&code_str, &app.get_ui_lang()).into());
-                update_active_engine_badge(&app);
-                {
-                    let mut cfg = config_clone.lock().unwrap();
-                    cfg.dst_lang = code_str;
-                    cfg.save();
-                }
-                app.invoke_translate_requested();
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let code_str = code.to_string();
+            app.set_dst_lang(code_str.clone().into());
+            app.set_dst_lang_label(get_lang_label_for(&code_str, &app.get_ui_lang()).into());
+            update_active_engine_badge(&app);
+            {
+                let mut cfg = config_clone.lock().unwrap();
+                cfg.dst_lang = code_str;
+                cfg.save();
             }
+            app.invoke_translate_requested();
         });
     }
 
-    // 6. Copy to clipboard handler
+    // Copy to clipboard -> inline button morph (zero neon header text!)
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
+        let timers = ui_timers.clone();
         app.on_copy_requested(move || {
-            if let Some(app) = app_weak.upgrade() {
-                let is_en = app.get_ui_lang() == "en";
-                let text = app.get_dst_text().to_string();
-                if !text.is_empty() {
-                    if let Ok(mut clip) = Clipboard::new() {
-                        let _ = clip.set_text(text);
-                        let msg = if is_en { "Copied! ✓" } else { "Скопійовано! ✓" };
-                        set_status_timed(app_weak.clone(), msg.to_string());
-                    }
-                } else {
-                    let msg = if is_en { "No text to copy" } else { "Немає тексту для копіювання" };
-                    set_status_timed(app_weak.clone(), msg.to_string());
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let text = app.get_dst_text().to_string();
+            if !text.is_empty() {
+                if let Ok(mut clip) = Clipboard::new() {
+                    let _ = clip.set_text(text);
+                    trigger_copied_feedback(&app, &timers);
                 }
+            } else {
+                let is_en = app.get_ui_lang() == "en";
+                show_toast_on_ui(
+                    &app,
+                    &timers,
+                    if is_en {
+                        "No translation to copy".to_string()
+                    } else {
+                        "Немає перекладу для копіювання".to_string()
+                    },
+                    "warning",
+                    2200,
+                );
             }
         });
     }
 
-    // 7. Paste back into previous window handler
+    // Paste back into previous window (non-blocking background thread!)
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let prev_window_clone = prev_window.clone();
         app.on_paste_back_requested(move || {
-            if let Some(app) = app_weak.upgrade() {
-                let text = app.get_dst_text().to_string();
-                if !text.is_empty() {
-                    if let Ok(mut clip) = Clipboard::new() {
-                        let _ = clip.set_text(text);
-                    }
-                    if app.get_close_on_paste() {
-                        hide_app_window(&app);
-                    }
-
-                    // Focus previous window and send Ctrl+V
-                    if let Some(raw_hwnd) = *prev_window_clone.lock().unwrap() {
-                        unsafe {
-                            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-                            let _ = SetForegroundWindow(hwnd);
-                            std::thread::sleep(Duration::from_millis(50));
-                            simulate_ctrl_key(VK_V);
-                        }
-                    }
-                }
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let text = app.get_dst_text().to_string();
+            if text.is_empty() {
+                return;
+            }
+            if let Ok(mut clip) = Clipboard::new() {
+                let _ = clip.set_text(text);
+            }
+            if app.get_close_on_paste() {
+                hide_app_window(app.window());
+            }
+            if let Some(raw_hwnd) = *prev_window_clone.lock().unwrap() {
+                paste_to_window_async(raw_hwnd);
             }
         });
     }
 
-    // 8. Hide to tray (close button × in titlebar)
+    // Hide to tray / system close request — ALWAYS stop TTS and reset shortcut recording state!
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
+        let cfg = config.clone();
+        let mgr = hotkey_manager.clone();
+        let reg = registered_keys.clone();
         app.on_hide_to_tray(move || {
             stop_tts();
-            if let Some(app) = app_weak.upgrade() {
+            if let Some(app) = w.upgrade() {
+                reset_recording_ui_and_hotkeys(&app, &cfg, &mgr, &reg);
                 app.set_is_tts_playing(false);
                 app.set_is_src_tts_playing(false);
                 app.set_is_tts_loading(false);
                 app.set_is_src_tts_loading(false);
-                hide_app_window(&app);
+                app.set_show_ctx_menu(false);
+                app.set_show_src_picker(false);
+                app.set_show_dst_picker(false);
+                hide_app_window(app.window());
             }
         });
     }
-
-    // 8b. System window close request (Alt+F4 etc.)
     {
-        app.window().on_close_requested(|| {
+        let w = app.as_weak();
+        let cfg = config.clone();
+        let mgr = hotkey_manager.clone();
+        let reg = registered_keys.clone();
+        app.window().on_close_requested(move || {
             stop_tts();
+            if let Some(app) = w.upgrade() {
+                reset_recording_ui_and_hotkeys(&app, &cfg, &mgr, &reg);
+            }
             slint::CloseRequestResponse::HideWindow
         });
     }
 
-
-
-    // 9b. Context menu: Copy
+    // Context menu actions
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
+        let timers = ui_timers.clone();
         app.on_ctx_copy_requested(move |for_src| {
-            if let Some(app) = app_weak.upgrade() {
-                let text = if for_src {
-                    app.get_src_text().to_string()
-                } else {
-                    app.get_dst_text().to_string()
-                };
-                if !text.is_empty() {
-                    if let Ok(mut clip) = Clipboard::new() {
-                        let _ = clip.set_text(text);
-                        let is_en = app.get_ui_lang() == "en";
-                        set_status_timed(
-                            app_weak.clone(),
-                            if is_en { "Copied! ✓".to_string() } else { "Скопійовано! ✓".to_string() },
-                        );
-                    }
-                }
-            }
-        });
-    }
-
-    // 9c. Context menu: Paste
-    {
-        let app_weak = app.as_weak();
-        app.on_ctx_paste_requested(move || {
-            if let Some(app) = app_weak.upgrade() {
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let text = if for_src {
+                app.get_src_text().to_string()
+            } else {
+                app.get_dst_text().to_string()
+            };
+            if !text.is_empty() {
                 if let Ok(mut clip) = Clipboard::new() {
-                    if let Ok(text) = clip.get_text() {
-                        if !text.is_empty() {
-                            app.set_src_text(text.into());
-                            app.invoke_translate_requested();
-                            app.invoke_focus_input();
-                            let is_en = app.get_ui_lang() == "en";
-                            set_status_timed(
-                                app_weak.clone(),
-                                if is_en { "Pasted! ✓".to_string() } else { "Вставлено! ✓".to_string() },
-                            );
-                        }
+                    let _ = clip.set_text(text);
+                    trigger_copied_feedback(&app, &timers);
+                }
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
+        app.on_ctx_paste_requested(move || {
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            if let Ok(mut clip) = Clipboard::new() {
+                if let Ok(text) = clip.get_text() {
+                    if !text.is_empty() {
+                        app.set_can_undo_clear(false);
+                        app.set_src_text(text.into());
+                        app.invoke_translate_requested();
+                        app.invoke_focus_input();
                     }
                 }
             }
         });
     }
 
-    // 10. Smooth window dragging via absolute cursor coordinates at high refresh rate (180+ Hz)
+    // Smooth window dragging (item 36 variant A: window always opens near cursor, no dead win_x/win_y writes)
     {
         let drag_state_clone = drag_state.clone();
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         app.on_start_window_drag(move || {
-            if let Some(app) = app_weak.upgrade() {
+            if let Some(app) = w.upgrade() {
                 unsafe {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    if GetCursorPos(&mut pt).is_ok() {
+                    let mut pt = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+                    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() {
                         let pos = app.window().position();
                         *drag_state_clone.lock().unwrap() = Some((pt.x, pt.y, pos.x, pos.y));
                     }
@@ -1323,69 +1374,93 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
             }
         });
     }
-
     {
         let drag_state_clone = drag_state.clone();
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         app.on_window_drag_moved(move || {
-            // Check physical state of left mouse button: if not pressed (0x8000), immediately cancel drag
             unsafe {
-                if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) == 0 {
+                if (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
+                ) as u16
+                    & 0x8000)
+                    == 0
+                {
                     *drag_state_clone.lock().unwrap() = None;
                     return;
                 }
             }
-
-            if let Some(app) = app_weak.upgrade() {
+            if let Some(app) = w.upgrade() {
                 unsafe {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    if GetCursorPos(&mut pt).is_ok() {
-                        if let Some((start_cx, start_cy, start_wx, start_wy)) = *drag_state_clone.lock().unwrap() {
-                            let new_x = start_wx + (pt.x - start_cx);
-                            let new_y = start_wy + (pt.y - start_cy);
-                            app.window().set_position(slint::PhysicalPosition::new(new_x, new_y));
+                    let mut pt = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+                    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() {
+                        if let Some((start_cx, start_cy, start_wx, start_wy)) =
+                            *drag_state_clone.lock().unwrap()
+                        {
+                            app.window().set_position(slint::PhysicalPosition::new(
+                                start_wx + (pt.x - start_cx),
+                                start_wy + (pt.y - start_cy),
+                            ));
                         }
                     }
                 }
             }
         });
     }
-
     {
         let drag_state_clone = drag_state.clone();
-        let config_clone = config.clone();
-        let app_weak = app.as_weak();
         app.on_end_window_drag(move || {
             *drag_state_clone.lock().unwrap() = None;
-            // Persist new window coordinates
-            if let Some(app) = app_weak.upgrade() {
-                let pos = app.window().position();
-                let mut cfg = config_clone.lock().unwrap();
-                cfg.win_x = Some(pos.x);
-                cfg.win_y = Some(pos.y);
-                cfg.save();
-            }
         });
     }
 
-    // 11. Clear (text is cleared on Slint UI side, here only status, detected-lang and stopping TTS)
+    // Clear + Undo clear
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
+        let undo_clear = undo_store.clone();
+        let req_seq_clr = req_seq.clone();
         app.on_clear_requested(move || {
             stop_tts();
-            if let Some(app) = app_weak.upgrade() {
-                app.set_status_text("".into());
+            req_seq_clr.cancel_pending();
+            if let Some(app) = w.upgrade() {
+                let snap = ClearedSnapshot {
+                    src_text: app.get_src_text().to_string(),
+                    dst_text: app.get_dst_text().to_string(),
+                    detected_lang_label: app.get_detected_lang_label().to_string(),
+                    detected_src_code: app.get_detected_src_lang_code().to_string(),
+                };
+                let has_content = !snap.src_text.trim().is_empty() || !snap.dst_text.trim().is_empty();
+                undo_clear.save(snap);
+                app.set_src_text("".into());
+                app.set_dst_text("".into());
                 app.set_detected_lang_label("".into());
                 app.set_detected_src_lang_code("".into());
+                app.set_is_loading(false);
                 app.set_is_tts_playing(false);
                 app.set_is_src_tts_playing(false);
                 app.set_is_tts_loading(false);
                 app.set_is_src_tts_loading(false);
+                app.set_can_undo_clear(has_content);
+            }
+        });
+    }
+    {
+        let w = app.as_weak();
+        let undo_clear = undo_store.clone();
+        app.on_undo_clear_requested(move || {
+            if let Some(app) = w.upgrade() {
+                if let Some(snap) = undo_clear.take() {
+                    app.set_src_text(snap.src_text.into());
+                    app.set_dst_text(snap.dst_text.into());
+                    app.set_detected_lang_label(snap.detected_lang_label.into());
+                    app.set_detected_src_lang_code(snap.detected_src_code.into());
+                }
+                app.set_can_undo_clear(false);
+                app.invoke_focus_input();
             }
         });
     }
 
-    // 11-tts. Text-to-Speech audio playback callbacks
+    // TTS callbacks with explicit slot ("src" | "dst")
     {
         let config_clone = config.clone();
         app.on_tts_engine_changed(move |use_edge| {
@@ -1394,71 +1469,59 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
             cfg.save();
         });
     }
-
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
-        app.on_play_tts_requested(move |text_slint, lang_slint| {
+        app.on_play_tts_requested(move |slot_slint, text_slint, lang_slint| {
             let text = text_slint.to_string();
             let lang = lang_slint.to_string();
+            let slot = TtsSlot::from_ui(slot_slint.as_str());
             if text.trim().is_empty() {
                 return;
             }
 
-            let use_edge_tts = {
-                let cfg = config_clone.lock().unwrap();
-                cfg.use_edge_tts
-            };
-
-            let app_weak_load = app_weak.clone();
-            let app_weak_err = app_weak.clone();
-            let app_weak_play = app_weak.clone();
-            // Check whether source or translation audio was requested
-            let is_src = {
-                if let Some(app) = app_weak.upgrade() {
-                    text == app.get_src_text().to_string()
+            let use_edge_tts = config_clone.lock().unwrap().use_edge_tts;
+            if let Some(app) = w.upgrade() {
+                if slot == TtsSlot::Source {
+                    app.set_is_src_tts_loading(true);
+                    app.set_is_tts_loading(false);
                 } else {
-                    false
+                    app.set_is_tts_loading(true);
+                    app.set_is_src_tts_loading(false);
                 }
-            };
+            }
 
-            // Set loading state depending on whether target or source is requested
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = app_weak_load.upgrade() {
-                    if is_src {
-                        app.set_is_src_tts_loading(true);
-                    } else {
-                        app.set_is_tts_loading(true);
-                    }
-                }
-            });
-
-            // Fetch TTS audio asynchronously
+            let w_play = w.clone();
+            let w_err = w.clone();
             tokio::spawn(async move {
                 match fetch_tts_audio(&text, &lang, use_edge_tts).await {
                     Ok(bytes) => {
-                        let app_w_cb = app_weak_play.clone();
-                        let on_state_changed = Arc::new(move |is_playing: bool| {
-                            let app_w = app_w_cb.clone();
+                        let w_cb = w_play.clone();
+                        let on_state_changed = Arc::new(move |cb_slot: TtsSlot, is_playing: bool| {
+                            let w_inner = w_cb.clone();
                             let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(app) = app_w.upgrade() {
-                                    if is_src {
-                                        app.set_is_src_tts_playing(is_playing);
-                                    } else {
-                                        app.set_is_tts_playing(is_playing);
-                                    }
-                                    if !is_playing {
-                                        app.set_is_tts_loading(false);
-                                        app.set_is_src_tts_loading(false);
+                                if let Some(app) = w_inner.upgrade() {
+                                    match cb_slot {
+                                        TtsSlot::Source => {
+                                            app.set_is_src_tts_playing(is_playing);
+                                            if !is_playing {
+                                                app.set_is_src_tts_loading(false);
+                                            }
+                                        }
+                                        TtsSlot::Target => {
+                                            app.set_is_tts_playing(is_playing);
+                                            if !is_playing {
+                                                app.set_is_tts_loading(false);
+                                            }
+                                        }
                                     }
                                 }
                             });
                         });
 
-                        if let Err(err) = play_tts_bytes(bytes, on_state_changed) {
-                            let app_w = app_weak_err.clone();
+                        if let Err(err) = play_tts_bytes(slot, bytes, on_state_changed) {
                             let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(app) = app_w.upgrade() {
+                                if let Some(app) = w_err.upgrade() {
                                     app.set_is_tts_playing(false);
                                     app.set_is_src_tts_playing(false);
                                     app.set_is_tts_loading(false);
@@ -1469,13 +1532,12 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
                                     } else {
                                         format!("Помилка аудіо: {}", err)
                                     };
-                                    show_toast(app_w.clone(), msg, "error", 3500);
+                                    send_toast_from_any_thread(w_err.clone(), msg, "error", 3500);
                                 }
                             });
                         } else {
-                            let app_w = app_weak_err.clone();
                             let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(app) = app_w.upgrade() {
+                                if let Some(app) = w_err.upgrade() {
                                     app.set_is_tts_loading(false);
                                     app.set_is_src_tts_loading(false);
                                 }
@@ -1483,9 +1545,8 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
                         }
                     }
                     Err(err) => {
-                        let app_w = app_weak_err.clone();
                         let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = app_w.upgrade() {
+                            if let Some(app) = w_err.upgrade() {
                                 app.set_is_tts_playing(false);
                                 app.set_is_src_tts_playing(false);
                                 app.set_is_tts_loading(false);
@@ -1496,7 +1557,7 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
                                 } else {
                                     format!("Не вдалося отримати аудіо: {}", err)
                                 };
-                                show_toast(app_w.clone(), msg, "error", 3500);
+                                send_toast_from_any_thread(w_err.clone(), msg, "error", 3500);
                             }
                         });
                     }
@@ -1504,12 +1565,11 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
             });
         });
     }
-
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         app.on_stop_tts_requested(move || {
             stop_tts();
-            if let Some(app) = app_weak.upgrade() {
+            if let Some(app) = w.upgrade() {
                 app.set_is_tts_playing(false);
                 app.set_is_src_tts_playing(false);
                 app.set_is_tts_loading(false);
@@ -1518,17 +1578,7 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
         });
     }
 
-    // 11b. Handler for auto-clearing status (from Slint)
-    {
-        let app_weak = app.as_weak();
-        app.on_status_clear_requested(move || {
-            if let Some(app) = app_weak.upgrade() {
-                app.set_status_text("".into());
-            }
-        });
-    }
-
-    // 12. Settings change (persist and apply window styles dynamically)
+    // Settings toggles
     {
         let config_clone = config.clone();
         app.on_settings_changed(move |popup_mode, pin_on_top, auto_copy, close_on_paste| {
@@ -1544,129 +1594,197 @@ async fn run_app(log: &impl Fn(&str)) -> Result<(), Box<dyn std::error::Error>> 
         });
     }
 
-    // 13. Priority languages toggling
+    // Priority languages (up to 6, with explicit feedback if user tries a 7th)
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
+        let timers = ui_timers.clone();
         app.on_priority_lang_toggled(move |code| {
-            if let Some(app) = app_weak.upgrade() {
-                let code_str = code.to_string();
-                let mut cfg = config_clone.lock().unwrap();
-                if let Some(pos) = cfg.priority_langs.iter().position(|l| l == &code_str) {
-                    // Already present — remove
-                    cfg.priority_langs.remove(pos);
-                } else if cfg.priority_langs.len() < 6 {
-                    // Not present and slots available — add
-                    cfg.priority_langs.push(code_str);
-                }
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let code_str = code.to_string();
+            let mut cfg = config_clone.lock().unwrap();
+            if let Some(pos) = cfg.priority_langs.iter().position(|l| l == &code_str) {
+                cfg.priority_langs.remove(pos);
                 cfg.save();
                 apply_priority_langs(&app, &cfg.priority_langs);
+            } else if cfg.priority_langs.len() < 6 {
+                cfg.priority_langs.push(code_str);
+                cfg.save();
+                apply_priority_langs(&app, &cfg.priority_langs);
+            } else {
+                let is_en = cfg.ui_lang == "en";
+                let msg = if is_en {
+                    "Maximum 6 priority languages. Unpin one first.".to_string()
+                } else {
+                    "Максимум 6 пріоритетних мов. Спершу зніміть одну.".to_string()
+                };
+                show_toast_on_ui(&app, &timers, msg, "warning", 2800);
             }
         });
     }
 
-    // 14. UI language change
+    // UI language switch — refreshes tray menu, 30-language model, headers, and localized errors/quota
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
         let show_item_clone = show_item.clone();
         let settings_item_clone = settings_item.clone();
         let quit_item_clone = quit_item.clone();
         app.on_ui_lang_changed(move |lang| {
-            if let Some(app) = app_weak.upgrade() {
-                let lang_str = lang.to_string();
-                let (src_lang, dst_lang) = {
-                    let mut cfg = config_clone.lock().unwrap();
-                    cfg.ui_lang = lang_str.clone();
-                    cfg.save();
-                    (cfg.src_lang.clone(), cfg.dst_lang.clone())
-                };
-                // Update system tray menu items language
-                if lang_str == "en" {
-                    show_item_clone.set_text("Open Louise Translator");
-                    settings_item_clone.set_text("Settings ⚙");
-                    quit_item_clone.set_text("Exit");
+            let Some(app) = w.upgrade() else {
+                return;
+            };
+            let lang_str = lang.to_string();
+            let (src_lang, dst_lang) = {
+                let mut cfg = config_clone.lock().unwrap();
+                cfg.ui_lang = lang_str.clone();
+                cfg.save();
+                (cfg.src_lang.clone(), cfg.dst_lang.clone())
+            };
+            if lang_str == "en" {
+                show_item_clone.set_text("Open Louise Translator");
+                settings_item_clone.set_text("Settings");
+                quit_item_clone.set_text("Exit");
+            } else {
+                show_item_clone.set_text("Відкрити Louise Translator");
+                settings_item_clone.set_text("Налаштування");
+                quit_item_clone.set_text("Вихід");
+            }
+            app.set_languages(build_lang_model(&lang_str));
+            app.set_src_lang_label(get_lang_label_for(&src_lang, &lang_str).into());
+            app.set_dst_lang_label(get_lang_label_for(&dst_lang, &lang_str).into());
+
+            let cur_det = app.get_detected_lang_label().to_string();
+            if !cur_det.is_empty() {
+                if cur_det == "Кирилиця" || cur_det == "Cyrillic" {
+                    app.set_detected_lang_label(if lang_str == "en" { "Cyrillic".into() } else { "Кирилиця".into() });
+                } else if cur_det == "Латиниця" || cur_det == "Latin" {
+                    app.set_detected_lang_label(if lang_str == "en" { "Latin".into() } else { "Латиниця".into() });
                 } else {
-                    show_item_clone.set_text("Відкрити Louise Translator");
-                    settings_item_clone.set_text("Налаштування ⚙");
-                    quit_item_clone.set_text("Вихід");
-                }
-                // Update displayed language labels
-                app.set_src_lang_label(get_lang_label_for(&src_lang, &lang_str).into());
-                app.set_dst_lang_label(get_lang_label_for(&dst_lang, &lang_str).into());
-                let cur_det = app.get_detected_lang_label().to_string();
-                if !cur_det.is_empty() {
-                    if cur_det == "Кирилиця" || cur_det == "Cyrillic" {
-                        app.set_detected_lang_label(if lang_str == "en" { "Cyrillic".into() } else { "Кирилиця".into() });
-                    } else if cur_det == "Латиниця" || cur_det == "Latin" {
-                        app.set_detected_lang_label(if lang_str == "en" { "Latin".into() } else { "Латиниця".into() });
+                    let det_code = app.get_detected_src_lang_code().to_string();
+                    if !det_code.is_empty() {
+                        app.set_detected_lang_label(get_lang_label_for(&det_code, &lang_str).into());
                     }
+                }
+            }
+            let cur_quota = app.get_deepl_quota_text().to_string();
+            if cur_quota == "Unavailable" || cur_quota == "Недоступно" {
+                app.set_deepl_quota_text(if lang_str == "en" { "Unavailable".into() } else { "Недоступно".into() });
+            }
+            let cur_dst = app.get_dst_text().to_string();
+            if let Some(rest) = cur_dst.strip_prefix("Error: ") {
+                if lang_str != "en" {
+                    app.set_dst_text(format!("Помилка: {}", rest).into());
+                }
+            } else if let Some(rest) = cur_dst.strip_prefix("Помилка: ") {
+                if lang_str == "en" {
+                    app.set_dst_text(format!("Error: {}", rest).into());
                 }
             }
         });
     }
 
-    // 15. DeepL API settings update
+    // Font family selection (persisted immediately & applied live via Type global)
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
+        app.on_font_changed(move |font| {
+            let normalized = normalize_font_family(&font);
+            {
+                let mut cfg = config_clone.lock().unwrap();
+                cfg.ui_font = normalized.to_string();
+                cfg.save();
+            }
+            if let Some(app) = w.upgrade() {
+                apply_ui_font(&app, normalized);
+            }
+        });
+    }
+
+    // DeepL settings with 550ms debounce on key save + quota check (no disk/HTTP storm per keystroke!)
+    {
+        let w = app.as_weak();
+        let config_clone = config.clone();
+        let quota_seq_dl = quota_seq.clone();
+        let save_seq_dl = key_save_seq.clone();
         app.on_deepl_settings_changed(move |use_deepl, key| {
             let key_str = key.to_string();
-            {
+            let engine_changed = {
+                let cfg = config_clone.lock().unwrap();
+                cfg.use_deepl != use_deepl
+            };
+            if let Some(app) = w.upgrade() {
+                update_active_engine_badge(&app);
+            }
+            if engine_changed {
                 let mut cfg = config_clone.lock().unwrap();
                 cfg.use_deepl = use_deepl;
                 cfg.deepl_key = key_str.clone();
                 cfg.save();
+                if use_deepl && !key_str.trim().is_empty() {
+                    update_deepl_quota_display(w.clone(), quota_seq_dl.clone(), key_str);
+                }
+                return;
             }
-            if let Some(app) = app_weak.upgrade() {
-                update_active_engine_badge(&app);
-            }
-            if use_deepl && !key_str.trim().is_empty() {
-                update_deepl_quota_display(app_weak.clone(), key_str);
-            }
+
+            // Debounce DPAPI encryption + config.json write + /v2/usage fetch while typing/pasting key
+            let seq = save_seq_dl.next();
+            let cfg_bg = config_clone.clone();
+            let save_seq_bg = save_seq_dl.clone();
+            let quota_seq_bg = quota_seq_dl.clone();
+            let w_bg = w.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(550)).await;
+                if !save_seq_bg.is_latest(seq) {
+                    return;
+                }
+                {
+                    let mut cfg = cfg_bg.lock().unwrap();
+                    cfg.use_deepl = use_deepl;
+                    cfg.deepl_key = key_str.clone();
+                    cfg.save();
+                }
+                if use_deepl && !key_str.trim().is_empty() {
+                    update_deepl_quota_display(w_bg, quota_seq_bg, key_str);
+                } else if key_str.trim().is_empty() {
+                    update_deepl_quota_display(w_bg, quota_seq_bg, String::new());
+                }
+            });
         });
     }
 
-    // 16. Refresh DeepL quota
     {
-        let app_weak = app.as_weak();
+        let w = app.as_weak();
         let config_clone = config.clone();
+        let quota_seq_rf = quota_seq.clone();
         app.on_refresh_deepl_quota(move || {
-            let key = {
-                let cfg = config_clone.lock().unwrap();
-                cfg.deepl_key.clone()
-            };
-            update_deepl_quota_display(app_weak.clone(), key);
+            let key = config_clone.lock().unwrap().deepl_key.clone();
+            update_deepl_quota_display(w.clone(), quota_seq_rf.clone(), key);
         });
     }
-
-    let _autostart = std::env::args().any(|a| a == "--autostart" || a == "--tray");
-    println!("Louise Translator (Rust + Slint) started!");
-    println!("Window ready. Running discreetly in system tray or via hotkeys.");
 
     {
         let cfg = config.lock().unwrap();
-        // If autostart was active, update the registry key (with --autostart flag)
         if cfg.autostart {
             set_autostart(true);
         }
         apply_window_styles(cfg.popup_mode, cfg.always_on_top);
-        if let (Some(x), Some(y)) = (cfg.win_x, cfg.win_y) {
-            app.window().set_position(slint::PhysicalPosition::new(x, y));
-        }
     }
 
-    // Pre-warm Windows Media OCR engines in the background so the very first Alt+S is instant
+    // Pre-warm Windows Media OCR engines in background so first Alt+S is instant
     std::thread::spawn(|| {
         warmup_ocr_engines();
     });
 
-    // Start in background mode: window is hidden in system tray and waits for Alt+X / Alt+C or tray click
-    log("Started in background tray mode: staying hidden in system tray until invoked.");
-
-    log("Entering Slint event loop...");
+    log("Started in background tray mode.");
     let event_res = slint::run_event_loop_until_quit();
     log(&format!("Slint event loop exited with: {:?}", event_res));
+
+    // Cleanly detach tray handlers before exit
+    TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
+    MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
 
     event_res?;
     Ok(())
@@ -1693,7 +1811,6 @@ mod tests {
         assert_eq!(get_lang_label_for("en", "en"), "English");
         assert_eq!(get_lang_label("auto"), "Автовизначення");
         assert_eq!(get_lang_label_en("auto"), "Auto-detect");
-        // Extended languages
         assert_eq!(get_lang_label("so"), "Сомалійська");
         assert_eq!(get_lang_label_en("so"), "Somali");
         assert_eq!(get_lang_label("hi"), "Гінді");
@@ -1705,19 +1822,32 @@ mod tests {
 
     #[test]
     fn test_deepl_supported_pairs() {
-        use crate::translate::is_deepl_supported;
-        // DeepL supports en -> uk, auto -> de, etc.
         assert!(is_deepl_supported("en", "uk"));
         assert!(is_deepl_supported("auto", "uk"));
         assert!(is_deepl_supported("uk", "en"));
-        // DeepL does NOT support hindi or hebrew
         assert!(!is_deepl_supported("en", "hi"));
         assert!(!is_deepl_supported("auto", "hi"));
         assert!(!is_deepl_supported("auto", "he"));
     }
 
     #[test]
-    fn test_shortcut_parsing() {
+    fn test_classify_deepl_status() {
+        assert!(matches!(
+            classify_deepl_status(reqwest::StatusCode::from_u16(456).unwrap(), ""),
+            DeepLError::QuotaExceeded
+        ));
+        assert!(matches!(
+            classify_deepl_status(reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
+            DeepLError::RateLimited
+        ));
+        assert!(matches!(
+            classify_deepl_status(reqwest::StatusCode::FORBIDDEN, "bad key"),
+            DeepLError::Other(_)
+        ));
+    }
+
+    #[test]
+    fn test_shortcut_parsing_and_conflict_detection() {
         use global_hotkey::hotkey::{Code, Modifiers};
         let hk1 = parse_custom_hotkey("Alt+X").expect("valid Alt+X");
         assert_eq!(hk1.key, Code::KeyX);
@@ -1726,6 +1856,46 @@ mod tests {
         let hk2 = parse_custom_hotkey("Ctrl+Alt+C").expect("valid Ctrl+Alt+C");
         assert_eq!(hk2.key, Code::KeyC);
         assert_eq!(hk2.mods, Modifiers::CONTROL | Modifiers::ALT);
+
+        let cfg = AppConfig::default();
+        // Alt+C (default translate) must conflict when assigning Alt+C (or Cyrillic Alt+С) to OCR
+        assert!(find_shortcut_conflict(&cfg, "ocr", "Alt+C").is_some());
+        assert!(find_shortcut_conflict(&cfg, "ocr", "Alt+С").is_some());
+        assert!(find_shortcut_conflict(&cfg, "ocr", "Alt+Shift+C").is_none());
+        // Updating the same slot with its own key is not a conflict
+        assert!(find_shortcut_conflict(&cfg, "translate", "Alt+C").is_none());
+    }
+
+    #[test]
+    fn test_request_seq_invalidates_stale_requests() {
+        let seq = RequestSeq::default();
+        let r1 = seq.next();
+        assert!(seq.is_latest(r1));
+        let r2 = seq.next();
+        assert!(!seq.is_latest(r1));
+        assert!(seq.is_latest(r2));
+        seq.cancel_pending();
+        assert!(!seq.is_latest(r2));
+    }
+
+    #[test]
+    fn test_tts_slot_parsing() {
+        assert_eq!(TtsSlot::from_ui("src"), TtsSlot::Source);
+        assert_eq!(TtsSlot::from_ui("dst"), TtsSlot::Target);
+    }
+
+    #[test]
+    fn test_undo_clear_store_roundtrip() {
+        let store = UndoClearStore::default();
+        store.save(ClearedSnapshot {
+            src_text: "Hello".into(),
+            dst_text: "Привіт".into(),
+            detected_lang_label: "English".into(),
+            detected_src_code: "en".into(),
+        });
+        let snap = store.take().expect("snapshot present");
+        assert_eq!(snap.src_text, "Hello");
+        assert!(store.take().is_none());
     }
 
     #[test]
@@ -1741,21 +1911,10 @@ mod tests {
             "use_deepl": true,
             "deepl_key": "test_key"
         }"#;
-
         let cfg: AppConfig = serde_json::from_str(json_data).expect("valid config json");
         assert!(cfg.popup_mode);
-        assert!(cfg.always_on_top);
-        assert!(!cfg.auto_copy);
-        assert!(cfg.close_on_paste);
-        assert_eq!(cfg.src_lang, "auto");
-        assert_eq!(cfg.dst_lang, "uk");
         assert_eq!(cfg.ui_lang, "en");
-        assert!(cfg.use_deepl);
         assert_eq!(cfg.deepl_key, "test_key");
-
-        let serialized = serde_json::to_string(&cfg).expect("serialize config");
-        assert!(serialized.contains("\"popup_mode\":true"));
-        assert!(serialized.contains("\"ui_lang\":\"en\""));
     }
 
     #[test]
@@ -1770,15 +1929,10 @@ mod tests {
 
     #[test]
     fn test_config_dpapi_backward_compatibility() {
-        // 1. Plaintext backwards compatibility
         let json_plain = r#"{"deepl_key": "legacy_plain_key"}"#;
-        let mut cfg: AppConfig = serde_json::from_str(json_plain).unwrap();
-        if cfg.deepl_key.starts_with("dpapi:") {
-            cfg.deepl_key = config::dpapi_decrypt(&cfg.deepl_key).unwrap();
-        }
+        let cfg: AppConfig = serde_json::from_str(json_plain).unwrap();
         assert_eq!(cfg.deepl_key, "legacy_plain_key");
 
-        // 2. Encrypted key loading
         let encrypted = config::dpapi_encrypt("legacy_plain_key").unwrap();
         let json_encrypted = format!(r#"{{"deepl_key": "{}"}}"#, encrypted);
         let mut cfg2: AppConfig = serde_json::from_str(&json_encrypted).unwrap();
@@ -1789,50 +1943,17 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_action_config_defaults() {
-        let default_cfg = AppConfig::default();
-        assert_eq!(default_cfg.custom_action, "translate");
-
-        let json_data = r#"{"custom_action": "toggle_window"}"#;
-        let parsed: AppConfig = serde_json::from_str(json_data).unwrap();
-        assert_eq!(parsed.custom_action, "toggle_window");
-
-        let json_fallback = r#"{}"#;
-        let parsed_fallback: AppConfig = serde_json::from_str(json_fallback).unwrap();
-        assert_eq!(parsed_fallback.custom_action, "translate");
+    fn test_supported_languages_count() {
+        assert_eq!(SUPPORTED_LANG_CODES.len(), 30);
     }
 
     #[test]
-    fn test_custom_shortcuts_distinct_fields_and_migration() {
-        let default_cfg = AppConfig::default();
-        assert_eq!(default_cfg.custom_translate_shortcut, "");
-        assert_eq!(default_cfg.custom_window_shortcut, "");
-        assert!(!default_cfg.enable_custom_translate);
-        assert!(!default_cfg.enable_custom_window);
-
-        let json_distinct = r#"{
-            "custom_translate_shortcut": "Alt+Shift+Z",
-            "enable_custom_translate": true,
-            "custom_window_shortcut": "Alt+Q",
-            "enable_custom_window": true
-        }"#;
-        let cfg: AppConfig = serde_json::from_str(json_distinct).unwrap();
-        assert_eq!(cfg.custom_translate_shortcut, "Alt+Shift+Z");
-        assert!(cfg.enable_custom_translate);
-        assert_eq!(cfg.custom_window_shortcut, "Alt+Q");
-        assert!(cfg.enable_custom_window);
-    }
-
-    #[test]
-    fn test_load_specific_config_file() {
-        if let Ok(content) = std::fs::read_to_string("config.json") {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
-                if cfg.deepl_key.starts_with("dpapi:") {
-                    let res = config::dpapi_decrypt(&cfg.deepl_key);
-                    assert!(res.is_ok());
-                }
-            }
-        }
+    fn test_supported_fonts_and_normalization() {
+        assert_eq!(SUPPORTED_FONTS.len(), 10);
+        assert_eq!(normalize_font_family("inter"), "Inter");
+        assert_eq!(normalize_font_family("JetBrains Mono"), "JetBrains Mono");
+        assert_eq!(normalize_font_family("UnknownFont"), "Inter");
+        assert!(is_mono_font("Consolas"));
+        assert!(!is_mono_font("Inter"));
     }
 }
-

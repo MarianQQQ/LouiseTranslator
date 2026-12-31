@@ -1,5 +1,50 @@
 use std::time::Duration;
-use crate::AppWindow;
+use crate::app_state::shared_http_client;
+use crate::tts::url_encode;
+
+/// Reason why translation fell back from DeepL to Google Translate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackReason {
+    None,
+    QuotaExceeded,
+    RateLimited,
+    NetworkOrAuth,
+}
+
+#[derive(Clone, Debug)]
+pub struct TranslateOutcome {
+    pub translated: String,
+    pub detected_lang: Option<String>,
+    pub engine_label: &'static str,
+    pub fallback_reason: FallbackReason,
+}
+
+#[derive(Clone, Debug)]
+pub enum DeepLError {
+    UnsupportedLanguage,
+    QuotaExceeded,
+    RateLimited,
+    Other(String),
+}
+
+impl std::fmt::Display for DeepLError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeepLError::UnsupportedLanguage => write!(f, "Target language not supported by DeepL"),
+            DeepLError::QuotaExceeded => write!(f, "DeepL quota exceeded (HTTP 456)"),
+            DeepLError::RateLimited => write!(f, "DeepL rate limit exceeded (HTTP 429)"),
+            DeepLError::Other(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+pub fn classify_deepl_status(status: reqwest::StatusCode, err_text: &str) -> DeepLError {
+    match status.as_u16() {
+        456 => DeepLError::QuotaExceeded,
+        429 => DeepLError::RateLimited,
+        _ => DeepLError::Other(format!("DeepL API error ({}): {}", status, err_text)),
+    }
+}
 
 // Post-processing of translation: restores punctuation marks and initial letter casing
 // which translation APIs occasionally drop for certain language pairs
@@ -125,18 +170,13 @@ pub async fn translate_deepl(
     src_lang: &str,
     dst_lang: &str,
     api_key: &str,
-) -> Result<(String, Option<String>), String> {
-    let target = to_deepl_target(dst_lang).ok_or_else(|| "Target language not supported by DeepL".to_string())?;
+) -> Result<(String, Option<String>), DeepLError> {
+    let target = to_deepl_target(dst_lang).ok_or(DeepLError::UnsupportedLanguage)?;
     let endpoint = if api_key.trim().ends_with(":fx") {
         "https://api-free.deepl.com/v2/translate"
     } else {
         "https://api.deepl.com/v2/translate"
     };
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
 
     let mut body = serde_json::json!({
         "text": [text],
@@ -149,26 +189,38 @@ pub async fn translate_deepl(
         }
     }
 
-    let res = client
-        .post(endpoint)
-        .header("Authorization", format!("DeepL-Auth-Key {}", api_key.trim()))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let client = shared_http_client();
+    let mut attempt = 0u8;
+    let res = loop {
+        let resp = client
+            .post(endpoint)
+            .header("Authorization", format!("DeepL-Auth-Key {}", api_key.trim()))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DeepLError::Other(e.to_string()))?;
+
+        // Single short backoff retry on HTTP 429; HTTP 456 falls back immediately.
+        if resp.status().as_u16() == 429 && attempt == 0 {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            continue;
+        }
+        break resp;
+    };
 
     if !res.status().is_success() {
         let status = res.status();
         let err_text = res.text().await.unwrap_or_default();
-        return Err(format!("DeepL API error ({}): {}", status, err_text));
+        return Err(classify_deepl_status(status, &err_text));
     }
 
-    let json: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+    let json: serde_json::Value = res.json().await.map_err(|e| DeepLError::Other(e.to_string()))?;
     let trans = json.get("translations")
         .and_then(|t| t.as_array())
         .and_then(|a| a.get(0))
-        .ok_or_else(|| "Invalid DeepL response format".to_string())?;
+        .ok_or_else(|| DeepLError::Other("Invalid DeepL response format".to_string()))?;
 
     let translated_text = trans.get("text")
         .and_then(|t| t.as_str())
@@ -180,7 +232,7 @@ pub async fn translate_deepl(
         .map(|s| s.to_lowercase());
 
     if translated_text.is_empty() {
-        Err("DeepL returned empty text".to_string())
+        Err(DeepLError::Other("DeepL returned empty text".to_string()))
     } else {
         Ok((fix_translation_punctuation(text, &translated_text), detected))
     }
@@ -213,12 +265,8 @@ pub async fn fetch_deepl_usage(api_key: &str) -> Result<(u64, u64), String> {
     } else {
         "https://api.deepl.com/v2/usage"
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
 
-    let res = client
+    let res = shared_http_client()
         .get(endpoint)
         .header("Authorization", format!("DeepL-Auth-Key {}", api_key.trim()))
         .send()
@@ -232,85 +280,22 @@ pub async fn fetch_deepl_usage(api_key: &str) -> Result<(u64, u64), String> {
     }
 
     let json: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+    // Prefer per-key limit when DeepL Cost Control restricts this specific API key.
+    let api_key_count = json.get("api_key_character_count").and_then(|v| v.as_u64());
+    let api_key_limit = json.get("api_key_character_limit").and_then(|v| v.as_u64());
+    if let (Some(k_count), Some(k_limit)) = (api_key_count, api_key_limit) {
+        if k_limit > 0 {
+            return Ok((k_count, k_limit));
+        }
+    }
     let count = json.get("character_count").and_then(|v| v.as_u64()).unwrap_or(0);
     let limit = json.get("character_limit").and_then(|v| v.as_u64()).unwrap_or(0);
     Ok((count, limit))
 }
 
-pub fn update_deepl_quota_display(app_weak: slint::Weak<AppWindow>, api_key: String) {
-    if api_key.trim().is_empty() {
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = app_weak.upgrade() {
-                app.set_deepl_quota_text("".into());
-                app.set_deepl_quota_percent(1.0);
-            }
-        });
-        return;
-    }
-    let app_w_load = app_weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = app_w_load.upgrade() {
-            app.set_deepl_quota_loading(true);
-        }
-    });
-
-    tokio::spawn(async move {
-        let res = fetch_deepl_usage(&api_key).await;
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = app_weak.upgrade() {
-                app.set_deepl_quota_loading(false);
-                match res {
-                    Ok((count, limit)) => {
-                        let remaining = limit.saturating_sub(count);
-                        let frac = if limit > 0 {
-                            (remaining as f32) / (limit as f32)
-                        } else {
-                            0.0
-                        };
-                        let percent = frac * 100.0;
-                        let text = format!("{} / {} ({:.1}%)", format_num_spaces(remaining), format_num_spaces(limit), percent);
-                        app.set_deepl_quota_text(text.into());
-                        app.set_deepl_quota_percent(frac);
-                    }
-                    Err(_) => {
-                        let err_msg = if app.get_ui_lang() == "en" { "Unavailable" } else { "Недоступно" };
-                        app.set_deepl_quota_text(err_msg.into());
-                    }
-                }
-            }
-        });
-    });
-}
-
-pub async fn translate_google(
-    text: &str,
-    src_lang: &str,
-    dst_lang: &str,
-) -> Result<(String, Option<String>), String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl={}&tl={}&dt=t&dj=1",
-        src_lang, dst_lang
-    );
-
-    let form = [("q", text)];
-    let response = client
-        .post(&url)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let json: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
-
+fn extract_google_sentences(json: &serde_json::Value) -> (String, Option<String>) {
     let mut result = String::new();
-    let mut detected_src: Option<String> = json.get("src").and_then(|s| s.as_str()).map(|s| s.to_string());
-
+    let detected = json.get("src").and_then(|s| s.as_str()).map(|s| s.to_string());
     if let Some(sentences) = json.get("sentences").and_then(|s| s.as_array()) {
         for s in sentences {
             if let Some(trans) = s.get("trans").and_then(|t| t.as_str()) {
@@ -318,24 +303,72 @@ pub async fn translate_google(
             }
         }
     }
+    (result, detected)
+}
+
+pub async fn translate_google(
+    text: &str,
+    src_lang: &str,
+    dst_lang: &str,
+) -> Result<(String, Option<String>), String> {
+    let client = shared_http_client();
+    let sl = url_encode(src_lang);
+    let tl = url_encode(dst_lang);
+    let form = [("q", text)];
+
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl={}&tl={}&dt=t&dj=1",
+        sl, tl
+    );
+
+    let mut primary_err: Option<String> = None;
+    let mut result = String::new();
+    let mut detected_src: Option<String> = None;
+
+    match client.post(&url).form(&form).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<serde_json::Value>().await {
+                Ok(json) => {
+                    let (r, d) = extract_google_sentences(&json);
+                    result = r;
+                    detected_src = d;
+                }
+                Err(e) => primary_err = Some(format!("Invalid Google response: {}", e)),
+            }
+        }
+        Ok(resp) => {
+            primary_err = Some(format!("Google Translate HTTP {}", resp.status().as_u16()));
+        }
+        Err(e) => primary_err = Some(e.to_string()),
+    }
 
     if result.is_empty() {
         let url_fallback = format!(
             "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&dj=1",
-            src_lang, dst_lang
+            sl, tl
         );
-        if let Ok(resp2) = client.post(&url_fallback).form(&form).send().await {
-            if let Ok(json2) = resp2.json::<serde_json::Value>().await {
-                if detected_src.is_none() {
-                    detected_src = json2.get("src").and_then(|s| s.as_str()).map(|s| s.to_string());
-                }
-                if let Some(sentences) = json2.get("sentences").and_then(|s| s.as_array()) {
-                    for s in sentences {
-                        if let Some(trans) = s.get("trans").and_then(|t| t.as_str()) {
-                            result.push_str(trans);
+        match client.post(&url_fallback).form(&form).send().await {
+            Ok(resp2) if resp2.status().is_success() => {
+                match resp2.json::<serde_json::Value>().await {
+                    Ok(json2) => {
+                        let (r2, d2) = extract_google_sentences(&json2);
+                        if detected_src.is_none() {
+                            detected_src = d2;
+                        }
+                        if !r2.is_empty() {
+                            result = r2;
                         }
                     }
+                    Err(e) => {
+                        return Err(primary_err.unwrap_or_else(|| format!("Invalid Google response: {}", e)));
+                    }
                 }
+            }
+            Ok(resp2) => {
+                return Err(primary_err.unwrap_or_else(|| format!("Google Translate HTTP {}", resp2.status().as_u16())));
+            }
+            Err(e) => {
+                return Err(primary_err.unwrap_or_else(|| e.to_string()));
             }
         }
     }
@@ -360,37 +393,68 @@ pub async fn translate_text(
     dst_lang: &str,
     deepl_key: &str,
     use_deepl: bool,
-) -> Result<(String, Option<String>, String, bool), String> {
+) -> Result<TranslateOutcome, String> {
     if text.trim().is_empty() {
         let label = if use_deepl && !deepl_key.trim().is_empty() && is_deepl_supported(src_lang, dst_lang) {
-            "DeepL ⚡"
+            "DeepL"
         } else {
             "Google"
         };
-        return Ok((String::new(), None, label.to_string(), false));
+        return Ok(TranslateOutcome {
+            translated: String::new(),
+            detected_lang: None,
+            engine_label: label,
+            fallback_reason: FallbackReason::None,
+        });
     }
 
     if use_deepl && !deepl_key.trim().is_empty() {
-        // If the selected language pair is not supported by DeepL, quietly use Google Translate without warning toast
+        // Quietly route unsupported language pairs through Google Translate without a warning toast
         if !is_deepl_supported(src_lang, dst_lang) {
             let (trans, detected) = translate_google(text, src_lang, dst_lang).await?;
-            return Ok((trans, detected, "Google".to_string(), false));
+            return Ok(TranslateOutcome {
+                translated: trans,
+                detected_lang: detected,
+                engine_label: "Google",
+                fallback_reason: FallbackReason::None,
+            });
         }
 
         match translate_deepl(text, src_lang, dst_lang, deepl_key).await {
             Ok((trans, detected)) => {
-                return Ok((trans, detected, "DeepL ⚡".to_string(), false));
+                return Ok(TranslateOutcome {
+                    translated: trans,
+                    detected_lang: detected,
+                    engine_label: "DeepL",
+                    fallback_reason: FallbackReason::None,
+                });
             }
-            Err(e) => {
-                eprintln!("[Louise] DeepL failed ({}), falling back to Google Translate", e);
+            Err(err) => {
+                let reason = match err {
+                    DeepLError::QuotaExceeded => FallbackReason::QuotaExceeded,
+                    DeepLError::RateLimited => FallbackReason::RateLimited,
+                    DeepLError::UnsupportedLanguage => FallbackReason::None,
+                    DeepLError::Other(_) => FallbackReason::NetworkOrAuth,
+                };
+                eprintln!("[Louise] DeepL failed ({}), falling back to Google Translate", err);
                 let (trans, detected) = translate_google(text, src_lang, dst_lang).await?;
-                return Ok((trans, detected, "Google".to_string(), true));
+                return Ok(TranslateOutcome {
+                    translated: trans,
+                    detected_lang: detected,
+                    engine_label: "Google",
+                    fallback_reason: reason,
+                });
             }
         }
     }
 
     let (trans, detected) = translate_google(text, src_lang, dst_lang).await?;
-    Ok((trans, detected, "Google".to_string(), false))
+    Ok(TranslateOutcome {
+        translated: trans,
+        detected_lang: detected,
+        engine_label: "Google",
+        fallback_reason: FallbackReason::None,
+    })
 }
 
 // Auto-detection: Russian letters -> Ukrainian, Ukrainian letters -> English, general Cyrillic -> English, others -> Ukrainian

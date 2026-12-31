@@ -1,6 +1,6 @@
 [package]
 name = "louisetranslator"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2024"
 description = "Louise — discreet, keyboard-first instant translator for Windows inspired by Dr. Louise Banks (Arrival)"
 
@@ -15,7 +15,17 @@ raw-window-handle = "0.6"
 reqwest = { version = "0.13.5", features = ["json", "form"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-slint = { version = "1.18.1", features = ["raw-window-handle-06", "unstable-winit-030"] }
+slint = { version = "1.18.1", default-features = false, features = [
+    "std",
+    "backend-default",
+    "renderer-skia",
+    "renderer-software",
+    "accessibility",
+    "compat-1-2",
+    "system-tray",
+    "raw-window-handle-06",
+    "unstable-winit-030",
+] }
 base64 = "0.23"
 kothok-edge-tts = "0.2"
 tokio = { version = "1.53.1", features = ["full"] }
@@ -33,6 +43,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_DataExchange",
+    "Win32_System_Registry",
     "Foundation",
     "Media_Ocr",
     "Media_Playback",
@@ -43,6 +54,5 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [build-dependencies]
-slint = "1.18.1"
 slint-build = "1.18.1"
 winres = "0.1.12"

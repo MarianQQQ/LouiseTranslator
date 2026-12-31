@@ -27,6 +27,80 @@ pub fn is_snipping_active() -> bool {
     SNIPPING_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// RAII guard that guarantees `SNIPPING_ACTIVE` is released on any return or unwind.
+pub struct SnipGuard;
+
+impl SnipGuard {
+    pub fn try_acquire() -> Option<Self> {
+        SNIPPING_ACTIVE
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SnipGuard {
+    fn drop(&mut self) {
+        SNIPPING_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// RAII owner for overlay GDI handles created by `run_snipping_overlay`.
+struct OverlayGdi {
+    hdc_screen: HDC,
+    hdc_orig: HDC,
+    hdc_dim: HDC,
+    hdc_back: HDC,
+    hbm_orig: HBITMAP,
+    hbm_dim: HBITMAP,
+    hbm_back: HBITMAP,
+    old_orig: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    old_dim: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    old_back: windows::Win32::Graphics::Gdi::HGDIOBJ,
+}
+
+impl Drop for OverlayGdi {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hdc_orig.is_invalid() && !self.old_orig.is_invalid() {
+                SelectObject(self.hdc_orig, self.old_orig);
+            }
+            if !self.hdc_dim.is_invalid() && !self.old_dim.is_invalid() {
+                SelectObject(self.hdc_dim, self.old_dim);
+            }
+            if !self.hdc_back.is_invalid() && !self.old_back.is_invalid() {
+                SelectObject(self.hdc_back, self.old_back);
+            }
+            if !self.hbm_orig.is_invalid() {
+                let _ = DeleteObject(self.hbm_orig.into());
+            }
+            if !self.hbm_dim.is_invalid() {
+                let _ = DeleteObject(self.hbm_dim.into());
+            }
+            if !self.hbm_back.is_invalid() {
+                let _ = DeleteObject(self.hbm_back.into());
+            }
+            if !self.hdc_orig.is_invalid() {
+                let _ = DeleteDC(self.hdc_orig);
+            }
+            if !self.hdc_dim.is_invalid() {
+                let _ = DeleteDC(self.hdc_dim);
+            }
+            if !self.hdc_back.is_invalid() {
+                let _ = DeleteDC(self.hdc_back);
+            }
+            if !self.hdc_screen.is_invalid() {
+                let _ = DeleteDC(self.hdc_screen);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SnipCapture {
     pub bgra: Vec<u8>,
@@ -332,6 +406,10 @@ unsafe fn create_bitmap_from_bgra(hdc_screen: HDC, width: i32, height: i32, pixe
 /// Freezes the current virtual screen, shows a full-screen interactive crosshair selector,
 /// and returns the cropped BGRA8 pixels of the user's selected rectangle (or `None` if cancelled).
 pub fn run_snipping_overlay() -> Result<Option<SnipCapture>, String> {
+    let Some(_snip_guard) = SnipGuard::try_acquire() else {
+        return Ok(None);
+    };
+
     unsafe {
         let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -375,6 +453,19 @@ pub fn run_snipping_overlay() -> Result<Option<SnipCapture>, String> {
         let old_dim = SelectObject(hdc_dim, hbm_dim.into());
         let old_back = SelectObject(hdc_back, hbm_back.into());
 
+        let _gdi_guard = OverlayGdi {
+            hdc_screen,
+            hdc_orig,
+            hdc_dim,
+            hdc_back,
+            hbm_orig,
+            hbm_dim,
+            hbm_back,
+            old_orig,
+            old_dim,
+            old_back,
+        };
+
         // Initialize backbuffer with dimmed screen
         let _ = BitBlt(hdc_back, 0, 0, vw, vh, Some(hdc_dim), 0, 0, SRCCOPY);
 
@@ -405,7 +496,7 @@ pub fn run_snipping_overlay() -> Result<Option<SnipCapture>, String> {
         };
         let _ = RegisterClassW(&wc);
 
-        let hwnd_res = CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(win_title.as_ptr()),
@@ -418,24 +509,8 @@ pub fn run_snipping_overlay() -> Result<Option<SnipCapture>, String> {
             None,
             Some(hinst.into()),
             None,
-        );
-
-        let hwnd = match hwnd_res {
-            Ok(h) => h,
-            Err(e) => {
-                SelectObject(hdc_orig, old_orig);
-                SelectObject(hdc_dim, old_dim);
-                SelectObject(hdc_back, old_back);
-                let _ = DeleteObject(hbm_orig.into());
-                let _ = DeleteObject(hbm_dim.into());
-                let _ = DeleteObject(hbm_back.into());
-                let _ = DeleteDC(hdc_orig);
-                let _ = DeleteDC(hdc_dim);
-                let _ = DeleteDC(hdc_back);
-                let _ = DeleteDC(hdc_screen);
-                return Err(format!("CreateWindowExW failed: {}", e));
-            }
-        };
+        )
+        .map_err(|e| format!("CreateWindowExW failed: {}", e))?;
 
         SetWindowLongPtrW(
             hwnd,
@@ -455,18 +530,6 @@ pub fn run_snipping_overlay() -> Result<Option<SnipCapture>, String> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-
-        // Cleanup GDI resources
-        SelectObject(hdc_orig, old_orig);
-        SelectObject(hdc_dim, old_dim);
-        SelectObject(hdc_back, old_back);
-        let _ = DeleteObject(hbm_orig.into());
-        let _ = DeleteObject(hbm_dim.into());
-        let _ = DeleteObject(hbm_back.into());
-        let _ = DeleteDC(hdc_orig);
-        let _ = DeleteDC(hdc_dim);
-        let _ = DeleteDC(hdc_back);
-        let _ = DeleteDC(hdc_screen);
 
         if let Some((rx, ry, rw, rh)) = overlay_state.confirmed_rect {
             let cropped = crop_bgra_buffer(
@@ -546,5 +609,16 @@ mod tests {
         // Row 1 of crop: (1, 3) and (2, 3)
         assert_eq!(&cropped[8..12], &[1, 3, 10, 255]);
         assert_eq!(&cropped[12..16], &[2, 3, 10, 255]);
+    }
+
+    #[test]
+    fn test_snip_guard_prevents_reentry() {
+        assert!(!is_snipping_active());
+        let g1 = SnipGuard::try_acquire();
+        assert!(g1.is_some());
+        assert!(is_snipping_active());
+        assert!(SnipGuard::try_acquire().is_none());
+        drop(g1);
+        assert!(!is_snipping_active());
     }
 }

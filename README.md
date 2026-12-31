@@ -75,9 +75,9 @@
 <summary><b>🔑 Free DeepL API Key setup</b></summary>
 <br>
 
-1. Register at [deepl.com/pro-api](https://www.deepl.com/pro-api) (Free: 500k chars/month).
-2. Copy your **Authentication Key** (ends with `:fx`).
-3. Open Louise → `⚙` Settings → **Engine & API** → paste key into DeepL card.
+1. Create an API key at [deepl.com/pro-api](https://www.deepl.com/pro-api) (new Developer plan includes a 1M-character one-time pool; legacy Free `:fx` keys remain 500k chars/month).
+2. Copy your **Authentication Key** (ends with `:fx` for Free/Developer keys).
+3. Open Louise → `⚙` Settings → **Engine & API** → paste key into the DeepL card. Remaining quota is read live from `/v2/usage`.
 
 </details>
 

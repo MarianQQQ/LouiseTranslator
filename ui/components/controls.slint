@@ -1,0 +1,1078 @@
+import { Palette, Type, Space } from "../theme.slint";
+import {
+    FlagBadge, ChevronDown, CloseIcon, ScanIcon,
+    SpeakerIcon, StopSquareIcon, ClockIcon,
+} from "icons.slint";
+
+// Header icon button (? and ⚙) with delayed hover tooltip signal
+export component WindowBtn inherits Rectangle {
+    in property <string> a11y-label: "";
+    in property <bool> active: false;
+    callback clicked();
+    callback hover-changed(bool, length, length);
+
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+    accessible-action-default => { root.clicked(); }
+
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: ta.pressed ? #ffffff1e : (root.active ? #ffffff16 : (ta.has-hover ? #ffffff12 : transparent));
+    border-width: 1px;
+    border-color: fs.has-focus ? Palette.border-focus : transparent;
+
+    animate background { duration: 100ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            root.hover-changed(self.has-hover, root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height);
+        }
+    }
+}
+
+export component CloseButton inherits Rectangle {
+    in property <string> a11y-label: "Hide to tray";
+    callback clicked();
+    callback hover-changed(bool, length, length);
+
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+    accessible-action-default => { root.clicked(); }
+
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: ta.pressed ? Palette.close-pressed : (ta.has-hover ? Palette.close-hover : transparent);
+    border-width: 1px;
+    border-color: fs.has-focus ? Palette.border-focus : transparent;
+
+    animate background { duration: 80ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    CloseIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        icon-color: ta.has-hover ? #ffffff : Palette.text-muted;
+    }
+
+    ta := TouchArea {
+        width: 100%; height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            root.hover-changed(self.has-hover, root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height);
+        }
+    }
+}
+
+// Unified action button; supports inline Copied morph without layout shift
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> is-primary: false;
+    in property <bool> is-confirmed: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    background: root.is-confirmed ? Palette.confirm-bg :
+        (root.is-primary ?
+            (ta.pressed ? Palette.pri-pressed : (ta.has-hover ? Palette.pri-hover : Palette.pri-bg)) :
+            (ta.pressed ? Palette.surface-pressed : (ta.has-hover ? Palette.surface-hover : Palette.surface)));
+    border-color: fs.has-focus ? Palette.border-focus :
+        (root.is-confirmed ? Palette.confirm-border :
+            (root.is-primary ? Palette.pri-bg :
+                (ta.has-hover ? Palette.border-strong : Palette.border)));
+    border-width: 1px;
+    border-radius: Space.control-radius;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.text;
+        color: root.is-confirmed ? Palette.text-primary :
+            (root.is-primary ? Palette.pri-text : (ta.has-hover ? Palette.text-primary : Palette.text-secondary));
+        font-size: Type.ui;
+        font-family: Type.font;
+        font-weight: root.is-primary || root.is-confirmed ? 600 : 500;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+export component LangTabButton inherits Rectangle {
+    in property <string> text: "Ukrainian";
+    in property <string> lang-code: "uk";
+    in property <bool> is-open: false;
+    callback clicked();
+
+    accessible-role: combobox;
+    accessible-label: root.text;
+    accessible-expanded: root.is-open;
+    accessible-action-default => { root.clicked(); }
+
+    height: 38px;
+    background: root.is-open ? Palette.surface-hover : (ta.pressed ? Palette.surface-pressed : (ta.has-hover ? Palette.surface-raised : Palette.surface));
+    border-color: fs.has-focus || root.is-open ? Palette.border-focus : (ta.has-hover ? Palette.border-strong : Palette.border);
+    border-width: 1px;
+    border-radius: Space.card-radius;
+
+    animate background { duration: 100ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        alignment: center;
+
+        if root.lang-code != "auto": VerticalLayout {
+            alignment: center;
+            width: 22px;
+            FlagBadge { code: root.lang-code; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.text;
+                color: ta.has-hover || root.is-open ? Palette.text-primary : Palette.text-secondary;
+                font-size: Type.ui;
+                font-family: Type.font;
+                font-weight: 500;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ChevronDown {
+                icon-color: ta.has-hover || root.is-open ? Palette.text-primary : Palette.text-muted;
+            }
+        }
+    }
+}
+
+export component LangListItem inherits Rectangle {
+    in property <string> name;
+    in property <string> code;
+    in property <bool> is-selected;
+    callback clicked(string);
+
+    accessible-role: list-item;
+    accessible-label: root.name;
+    accessible-action-default => { root.clicked(root.code); }
+
+    height: 30px;
+    background: ta.pressed
+        ? Palette.surface-pressed
+        : (root.is-selected
+            ? (ta.has-hover ? Palette.list-selected-hover : Palette.list-selected)
+            : (ta.has-hover ? Palette.list-hover : transparent));
+    border-width: 1px;
+    border-color: root.is-selected ? #464652 : transparent;
+    border-radius: 5px;
+
+    animate background { duration: 90ms; easing: ease-out; }
+
+    ta := TouchArea {
+        clicked => { root.clicked(root.code); }
+        mouse-cursor: pointer;
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        if root.code != "auto": Rectangle {
+            width: 22px;
+            FlagBadge {
+                y: (parent.height - self.height) / 2;
+                code: root.code;
+            }
+        }
+
+        Text {
+            text: root.name;
+            color: root.is-selected ? Palette.text-primary : (ta.has-hover ? Palette.text-primary : Palette.text-secondary);
+            font-size: Type.ui;
+            font-family: Type.font;
+            font-weight: root.is-selected ? 600 : 400;
+            vertical-alignment: center;
+            horizontal-alignment: root.code == "auto" ? center : left;
+            overflow: elide;
+        }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in property <string> a11y-label: "";
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    accessible-role: checkbox;
+    accessible-label: root.a11y-label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Palette.surface-hover : Palette.surface-overlay;
+    border-color: fs.has-focus ? Palette.border-focus : (root.checked ? Palette.border-focus : Palette.border-strong);
+    border-width: 1.2px;
+
+    animate background { duration: 140ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+        mouse-cursor: pointer;
+    }
+
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.checked ? Palette.text-primary : Palette.text-subtle;
+        x: root.checked ? (parent.width - self.width - 3.5px) : 3.5px;
+        y: (parent.height - self.height) / 2;
+
+        animate x { duration: 140ms; easing: ease-out; }
+        animate background { duration: 140ms; easing: ease-out; }
+    }
+}
+
+export component SettingItem inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 52px;
+    background: Palette.surface;
+    border-color: Palette.border;
+    border-width: 1px;
+    border-radius: Space.card-radius;
+
+    HorizontalLayout {
+        padding-left: Space.card-pad;
+        padding-right: Space.card-pad;
+        alignment: space-between;
+        spacing: 10px;
+
+        VerticalLayout {
+            spacing: 2px;
+            alignment: center;
+            horizontal-stretch: 1;
+
+            Text {
+                text: root.title;
+                color: Palette.text-primary;
+                font-family: Type.font;
+                font-size: Type.ui;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.subtitle;
+                color: Palette.text-muted;
+                font-family: Type.font;
+                font-size: Type.ui;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ToggleSwitch {
+                a11y-label: root.title;
+                checked <=> root.checked;
+                toggled(v) => { root.toggled(v); }
+            }
+        }
+    }
+}
+
+export component SettingsTabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    horizontal-stretch: 1;
+    height: 28px;
+    border-radius: 5px;
+    background: root.active ? Palette.surface-hover : (ta.has-hover ? #ffffff0c : transparent);
+    border-width: 1px;
+    border-color: fs.has-focus ? Palette.border-focus : transparent;
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.active ? Palette.text-primary : (ta.has-hover ? Palette.text-secondary : Palette.text-muted);
+        font-family: Type.font;
+        font-size: Type.ui;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Wide priority language cell so names like Ukrainian / Portuguese / Нідерландська never clip
+export component PrioLangBadge inherits Rectangle {
+    in property <string> code: "";
+    in property <string> lang-name: "";
+    in property <bool> is-active: false;
+    in property <bool> limit-reached: false;
+    callback clicked(string);
+
+    property <bool> is-disabled: !root.is-active && root.limit-reached;
+
+    accessible-role: checkbox;
+    accessible-label: root.lang-name;
+    accessible-checkable: true;
+    accessible-checked: root.is-active;
+    accessible-enabled: !root.is-disabled;
+    accessible-action-default => { root.clicked(root.code); }
+
+    height: 26px;
+    border-radius: Space.control-radius;
+    background: root.is-active ? Palette.surface-hover : (ta.has-hover && !root.is-disabled ? Palette.surface-raised : Palette.surface-overlay);
+    border-color: fs.has-focus ? Palette.border-focus : (root.is-active ? Palette.border-focus : (ta.has-hover && !root.is-disabled ? Palette.border-strong : Palette.border));
+    border-width: 1px;
+    opacity: root.is-disabled ? 0.42 : 1.0;
+
+    animate background { duration: 100ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        enabled: !root.is-disabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked(root.code);
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.is-disabled ? default : pointer;
+        clicked => { root.clicked(root.code); }
+    }
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        spacing: 6px;
+        alignment: start;
+
+        Rectangle {
+            width: 18px;
+            FlagBadge {
+                code: root.code;
+                y: (parent.height - self.height) / 2;
+                width: 18px;
+                height: 12.5px;
+            }
+        }
+
+        Text {
+            text: root.lang-name;
+            color: root.is-active ? Palette.text-primary : Palette.text-muted;
+            font-size: Type.ui;
+            font-family: Type.font;
+            font-weight: root.is-active ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component OcrPillButton inherits Rectangle {
+    in property <string> a11y-label: "Screen OCR";
+    callback clicked();
+    callback hover-changed(bool, length, length);
+
+    accessible-role: button;
+    accessible-label: root.a11y-label;
+    accessible-action-default => { root.clicked(); }
+
+    height: 22px;
+    border-radius: 5px;
+    background: ta.pressed ? Palette.surface-pressed : (ta.has-hover ? Palette.surface-hover : Palette.surface);
+    border-color: fs.has-focus ? Palette.border-focus : (ta.has-hover ? Palette.border-strong : Palette.border);
+    border-width: 1px;
+
+    animate background { duration: 100ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+        changed has-hover => {
+            root.hover-changed(self.has-hover, root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        spacing: 5px;
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            ScanIcon { icon-color: ta.has-hover ? Palette.text-primary : Palette.text-muted; }
+        }
+        Text {
+            text: "OCR";
+            color: ta.has-hover ? Palette.text-primary : Palette.text-muted;
+            font-size: Type.ui;
+            font-family: Type.font;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Fixed-width TTS pill with calm loading pulse (adapted from open-ui snippets/138 & shots/2040)
+export component TtsPillButton inherits Rectangle {
+    in property <bool> is-playing: false;
+    in property <bool> is-loading: false;
+    in property <string> text-idle: "Listen";
+    in property <string> text-stop: "Stop";
+    in property <string> text-loading: "Loading…";
+    callback clicked();
+    callback hover-changed(bool, length, length);
+
+    accessible-role: button;
+    accessible-label: root.is-loading ? root.text-loading : (root.is-playing ? root.text-stop : root.text-idle);
+    accessible-action-default => { root.clicked(); }
+
+    property <bool> active-state: root.is-playing || root.is-loading;
+
+    width: 82px;
+    height: 22px;
+    border-radius: 5px;
+    background: root.is-playing
+        ? (ta.pressed ? Palette.tts-bg : (ta.has-hover ? Palette.tts-bg-hover : Palette.tts-bg))
+        : (root.is-loading ? Palette.accent-surface : (ta.pressed ? Palette.surface-pressed : (ta.has-hover ? Palette.surface-hover : Palette.surface)));
+    border-color: fs.has-focus ? Palette.border-focus
+        : (root.is-playing ? Palette.tts-active
+            : (root.is-loading ? Palette.accent : (ta.has-hover ? Palette.border-strong : Palette.border)));
+    border-width: 1px;
+
+    animate background { duration: 120ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+        changed has-hover => {
+            root.hover-changed(self.has-hover, root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 5px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+            if root.is-playing: StopSquareIcon { icon-color: Palette.tts-active; }
+            if root.is-loading: ClockIcon {
+                icon-color: Palette.accent;
+                width: 11px; height: 11px;
+                opacity: 0.72;
+            }
+            if !root.is-playing && !root.is-loading: SpeakerIcon {
+                icon-color: ta.has-hover ? Palette.text-primary : Palette.text-muted;
+            }
+        }
+
+        Text {
+            text: root.is-loading ? "…" : (root.is-playing ? root.text-stop : root.text-idle);
+            color: root.is-playing ? Palette.tts-active : (root.is-loading ? Palette.accent : (ta.has-hover ? Palette.text-primary : Palette.text-muted));
+            font-size: Type.ui;
+            font-family: Type.font;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Ghost text preset chip (replaces the bordered 12-button wall in Shortcuts)
+component GhostPresetLink inherits Rectangle {
+    in property <string> label: "";
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    height: 20px;
+    border-radius: 4px;
+    background: ta.has-hover ? Palette.surface-hover : transparent;
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+
+    HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 5px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: ta.has-hover ? Palette.text-primary : Palette.text-muted;
+            font-family: Type.font-mono;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Single reusable ShortcutCard replacing ~840 lines of triple-duplicated markup
+export component ShortcutCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> ui-lang: "uk";
+    in property <string> default-label: "Alt + C";
+    in property <string> custom-combo: "";
+    in property <bool> is-recording: false;
+    in property <string> live-recording-text: "";
+    in property <string> preset1: "";
+    in property <string> preset2: "";
+    in property <string> preset3: "";
+    in property <string> preset4: "";
+
+    callback start-recording();
+    callback toggle-recording();
+    callback cancel-recording();
+    callback commit-combo(string);
+    callback clear-custom();
+    callback key-modifier-update(bool, bool, bool, bool, string);
+
+    property <string> local-pending: "";
+
+    background: Palette.surface;
+    border-color: root.is-recording ? Palette.accent : Palette.border;
+    border-width: 1px;
+    border-radius: Space.card-radius;
+
+    public function focus-recorder() {
+        recorder-fs.focus();
+    }
+
+    VerticalLayout {
+        padding: Space.card-pad;
+        spacing: 6px;
+
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.title;
+                color: Palette.text-primary;
+                font-family: Type.font;
+                font-size: Type.ui;
+                font-weight: 600;
+            }
+            Text {
+                text: root.subtitle;
+                color: Palette.text-muted;
+                font-family: Type.font;
+                font-size: Type.ui;
+                overflow: elide;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 28px;
+                background: root.is-recording ? Palette.accent-surface : Palette.surface-overlay;
+                border-color: root.is-recording ? Palette.accent : Palette.border;
+                border-width: 1px;
+                border-radius: Space.control-radius;
+
+                recorder-fs := FocusScope {
+                    width: 100%; height: 100%;
+                    enabled: root.is-recording;
+                    key-pressed(event) => {
+                        if event.text == Key.Escape {
+                            root.local-pending = "";
+                            root.cancel-recording();
+                            return EventResult.accept;
+                        }
+                        root.key-modifier-update(
+                            event.modifiers.control,
+                            event.modifiers.alt,
+                            event.modifiers.shift,
+                            event.modifiers.meta,
+                            event.text
+                        );
+                        EventResult.accept
+                    }
+                    key-released(event) => {
+                        if root.is-recording {
+                            root.commit-combo(event.text);
+                            return EventResult.accept;
+                        }
+                        EventResult.reject
+                    }
+                }
+
+                TouchArea {
+                    width: 100%; height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.start-recording();
+                        recorder-fs.focus();
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        if root.is-recording: VerticalLayout {
+                            alignment: center;
+                            ClockIcon { icon-color: Palette.accent; }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: root.is-recording
+                                    ? (root.live-recording-text != ""
+                                        ? root.live-recording-text
+                                        : (root.ui-lang == "en" ? "Press shortcut…" : "Натисніть клавіші…"))
+                                    : (root.custom-combo != "" ? root.custom-combo : root.default-label);
+                                color: root.is-recording ? Palette.accent : (root.custom-combo != "" ? Palette.accent : Palette.text-primary);
+                                font-family: Type.font-mono;
+                                font-size: Type.ui;
+                                font-weight: 700;
+                            }
+                        }
+
+                        if !root.is-recording: Text {
+                            text: root.custom-combo != ""
+                                ? (root.ui-lang == "en" ? "Custom" : "Власна")
+                                : (root.ui-lang == "en" ? "Default" : "Стандартна");
+                            color: root.custom-combo != "" ? Palette.accent : Palette.text-subtle;
+                            font-family: Type.font;
+                            font-size: Type.ui;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.custom-combo != "" && !root.is-recording: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            accessible-role: button;
+                            accessible-label: root.ui-lang == "en" ? "Reset shortcut" : "Скинути комбінацію";
+                            accessible-action-default => { root.clear-custom(); }
+
+                            width: 20px; height: 20px; border-radius: 4px;
+                            background: clr-ta.has-hover ? #ffffff18 : transparent;
+                            clr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.clear-custom(); }
+                            }
+                            CloseIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                icon-color: clr-ta.has-hover ? Palette.text-primary : Palette.text-muted;
+                                width: 8px; height: 8px;
+                            }
+                        }
+                    }
+                }
+            }
+
+            ActionButton {
+                width: 84px;
+                height: 28px;
+                text: root.is-recording
+                    ? (root.ui-lang == "en" ? "Cancel" : "Скасувати")
+                    : (root.ui-lang == "en" ? "Change" : "Змінити");
+                is-primary: root.is-recording;
+                clicked => {
+                    root.toggle-recording();
+                    if root.is-recording { recorder-fs.focus(); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 2px;
+            alignment: start;
+            Text {
+                text: root.ui-lang == "en" ? "Presets:" : "Швидко:";
+                color: Palette.text-subtle;
+                font-family: Type.font;
+                font-size: Type.ui;
+                vertical-alignment: center;
+            }
+            if root.preset1 != "": GhostPresetLink { label: root.preset1; clicked => { root.commit-combo("PRESET:" + root.preset1); } }
+            if root.preset2 != "": GhostPresetLink { label: root.preset2; clicked => { root.commit-combo("PRESET:" + root.preset2); } }
+            if root.preset3 != "": GhostPresetLink { label: root.preset3; clicked => { root.commit-combo("PRESET:" + root.preset3); } }
+            if root.preset4 != "": GhostPresetLink { label: root.preset4; clicked => { root.commit-combo("PRESET:" + root.preset4); } }
+        }
+    }
+}
+
+// Single reusable radio card for translation/TTS engine selection (zero decorative pills)
+export component EngineOptionCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> selected: false;
+    in property <color> active-color: Palette.accent;
+    in property <color> active-bg: Palette.accent-surface;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
+
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    height: 48px;
+    background: root.selected ? root.active-bg : (ta.has-hover ? Palette.surface-raised : Palette.surface);
+    border-color: fs.has-focus ? Palette.border-focus : (root.selected ? root.active-color : (ta.has-hover ? Palette.border-strong : Palette.border));
+    border-width: root.selected ? 1.5px : 1px;
+    border-radius: Space.card-radius;
+
+    animate background { duration: 100ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: Space.card-pad;
+        padding-right: Space.card-pad;
+        spacing: 8px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px; height: 14px; border-radius: 7px;
+                border-color: root.selected ? root.active-color : Palette.text-subtle;
+                border-width: 1.5px;
+                background: transparent;
+                if root.selected: Rectangle {
+                    x: 3px; y: 3px; width: 8px; height: 8px;
+                    border-radius: 4px; background: root.active-color;
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                color: root.selected ? Palette.text-primary : Palette.text-secondary;
+                font-family: Type.font;
+                font-size: Type.ui;
+                font-weight: 600;
+            }
+            Text {
+                text: root.subtitle;
+                color: Palette.text-muted;
+                font-family: Type.font;
+                font-size: Type.ui;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// Live font picker card — renders its own title & sample in `root.family`
+export component FontOptionCard inherits Rectangle {
+    in property <string> family: "Inter";
+    in property <string> subtitle: "";
+    in property <bool> selected: false;
+    callback clicked(string);
+
+    accessible-role: button;
+    accessible-label: root.family;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(root.family); }
+
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    height: 42px;
+    background: root.selected ? Palette.surface-hover : (ta.has-hover ? Palette.surface-raised : Palette.surface-overlay);
+    border-color: fs.has-focus ? Palette.border-focus : (root.selected ? Palette.border-focus : (ta.has-hover ? Palette.border-strong : Palette.border));
+    border-width: 1px;
+    border-radius: Space.control-radius;
+
+    animate background { duration: 100ms; }
+
+    fs := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked(root.family);
+                return EventResult.accept;
+            }
+            EventResult.reject
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(root.family); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 8px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 12px; height: 12px; border-radius: 6px;
+                border-color: root.selected ? Palette.text-primary : Palette.text-subtle;
+                border-width: 1.5px;
+                background: transparent;
+                if root.selected: Rectangle {
+                    x: 3px; y: 3px; width: 6px; height: 6px;
+                    border-radius: 3px; background: Palette.text-primary;
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.family;
+                color: root.selected ? Palette.text-primary : Palette.text-secondary;
+                font-family: root.family;
+                font-size: 12px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.subtitle;
+                color: Palette.text-muted;
+                font-family: root.family;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component HelpRow inherits Rectangle {
+    in property <string> key: "";
+    in property <string> desc: "";
+    height: 19px;
+    background: transparent;
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 120px;
+            Text {
+                text: root.key;
+                color: Palette.text-primary;
+                font-family: Type.font-mono;
+                font-size: 11px;
+                font-weight: 600;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+                x: 0;
+                width: 100%;
+                height: 100%;
+            }
+        }
+        Text {
+            text: root.desc;
+            color: Palette.text-muted;
+            font-family: Type.font;
+            font-size: Type.ui;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component HelpBullet inherits Rectangle {
+    in property <string> text: "";
+    background: transparent;
+    HorizontalLayout {
+        spacing: 6px;
+        Text {
+            text: "•";
+            color: Palette.text-subtle;
+            font-family: Type.font;
+            font-size: Type.ui;
+            width: 10px;
+            vertical-alignment: top;
+        }
+        Text {
+            text: root.text;
+            color: Palette.text-muted;
+            font-family: Type.font;
+            font-size: Type.ui;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+}

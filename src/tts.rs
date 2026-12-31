@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,9 +10,39 @@ use windows::Foundation::Uri;
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlayer, MediaPlaybackState};
 
+use crate::app_state::shared_http_client;
+
+/// Explicit playback slot so identical source/target text never highlights the wrong button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtsSlot {
+    Source,
+    Target,
+}
+
+impl TtsSlot {
+    pub fn from_ui(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("src") || raw.eq_ignore_ascii_case("source") {
+            TtsSlot::Source
+        } else {
+            TtsSlot::Target
+        }
+    }
+}
+
+type StateCb = Arc<dyn Fn(TtsSlot, bool) + Send + Sync>;
+
 static PLAYBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 static IS_PLAYING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PLAYER: Mutex<Option<MediaPlayer>> = Mutex::new(None);
+static ACTIVE_CALLBACK: Mutex<Option<(TtsSlot, StateCb)>> = Mutex::new(None);
+
+struct TempAudioFile(PathBuf);
+
+impl Drop for TempAudioFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 type TtsCache = Mutex<HashMap<(String, String, bool), Vec<u8>>>;
 static TTS_CACHE: std::sync::LazyLock<TtsCache> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -325,26 +356,19 @@ pub async fn fetch_google_tts_audio(clean_text: &str, tts_lang: &str) -> Result<
         return Err("No text to synthesize".to_string());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("HTTP Client error: {}", e))?;
-
     let mut combined_audio = Vec::new();
+    let client = shared_http_client();
 
     for chunk in chunks {
         let url = format!(
             "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl={}&q={}",
-            tts_lang,
+            url_encode(tts_lang),
             url_encode(&chunk)
         );
 
         let res = client
             .get(&url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            )
+            .timeout(Duration::from_secs(12))
             .send()
             .await
             .map_err(|e| format!("TTS network request failed: {}", e))?;
@@ -426,29 +450,36 @@ pub fn is_tts_playing() -> bool {
     IS_PLAYING.load(Ordering::Relaxed)
 }
 
-/// Stops any currently active TTS playback.
+/// Stops any currently active TTS playback and notifies the previous slot immediately.
 pub fn stop_tts() {
+    PLAYBACK_COUNTER.fetch_add(1, Ordering::SeqCst);
     IS_PLAYING.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = ACTIVE_PLAYER.lock() {
         if let Some(player) = guard.take() {
             let _ = player.Pause();
-            // Drop player to free all audio session resources
         }
+    }
+    let prev = ACTIVE_CALLBACK.lock().ok().and_then(|mut g| g.take());
+    if let Some((slot, cb)) = prev {
+        cb(slot, false);
     }
 }
 
-/// Plays audio bytes through native Windows MediaPlayer subsystem, invoking `on_state_changed` when starting and finishing.
+/// Plays audio bytes through native Windows MediaPlayer subsystem, invoking `on_state_changed`
+/// with the explicit `TtsSlot` when starting, finishing, or being superseded.
 pub fn play_tts_bytes(
+    slot: TtsSlot,
     audio_bytes: Vec<u8>,
-    on_state_changed: Arc<dyn Fn(bool) + Send + Sync>,
+    on_state_changed: StateCb,
 ) -> Result<(), String> {
-    // 1. Stop any ongoing playback
+    // 1. Stop any ongoing playback and guarantee previous slot flips back to idle
     stop_tts();
 
     let current_id = PLAYBACK_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
+    let pid = std::process::id();
 
-    // 2. Write bytes to temporary MP3 file
-    let temp_path = std::env::temp_dir().join(format!("louise_tts_{}.mp3", current_id));
+    // 2. Write bytes to process-unique temporary MP3 file (never collides across restarts)
+    let temp_path = std::env::temp_dir().join(format!("louise_tts_{}_{}.mp3", pid, current_id));
     fs::write(&temp_path, &audio_bytes).map_err(|e| format!("Failed to write temp audio file: {}", e))?;
 
     let abs_path = temp_path.to_string_lossy().to_string();
@@ -456,35 +487,51 @@ pub fn play_tts_bytes(
 
     // 3. Create Windows MediaPlayer and MediaSource from file URI
     let uri_h = HSTRING::from(&uri_string);
-    let uri = Uri::CreateUri(&uri_h).map_err(|e| format!("URI error: {}", e))?;
-    let source = MediaSource::CreateFromUri(&uri).map_err(|e| format!("MediaSource error: {}", e))?;
+    let uri = Uri::CreateUri(&uri_h).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        format!("URI error: {}", e)
+    })?;
+    let source = MediaSource::CreateFromUri(&uri).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        format!("MediaSource error: {}", e)
+    })?;
 
-    let player = MediaPlayer::new().map_err(|e| format!("MediaPlayer error: {}", e))?;
-    player.SetSource(&source).map_err(|e| format!("SetSource error: {}", e))?;
+    let player = MediaPlayer::new().map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        format!("MediaPlayer error: {}", e)
+    })?;
+    player.SetSource(&source).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        format!("SetSource error: {}", e)
+    })?;
 
-    // Store active player in global state
     {
         let mut guard = ACTIVE_PLAYER.lock().unwrap();
         *guard = Some(player.clone());
     }
+    {
+        let mut cb_guard = ACTIVE_CALLBACK.lock().unwrap();
+        *cb_guard = Some((slot, on_state_changed.clone()));
+    }
 
     IS_PLAYING.store(true, Ordering::SeqCst);
-    on_state_changed(true);
+    on_state_changed(slot, true);
 
-    player.Play().map_err(|e| format!("Play error: {}", e))?;
+    if let Err(e) = player.Play() {
+        stop_tts();
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("Play error: {}", e));
+    }
 
-    // 4. Monitor playback completion in background thread
-    let callback = on_state_changed.clone();
+    // 4. Monitor playback completion in background thread; RAII guard always deletes the temp file
     let player_clone = player.clone();
-    let temp_path_clone = temp_path.clone();
     std::thread::spawn(move || {
+        let _temp_guard = TempAudioFile(temp_path);
         let mut has_started = false;
         loop {
             std::thread::sleep(Duration::from_millis(100));
 
-            // Check if cancelled or new audio started
             if PLAYBACK_COUNTER.load(Ordering::SeqCst) != current_id || !IS_PLAYING.load(Ordering::Relaxed) {
-                let _ = fs::remove_file(&temp_path_clone);
                 break;
             }
 
@@ -492,18 +539,32 @@ pub fn play_tts_bytes(
                 if let Ok(state) = session.PlaybackState() {
                     if state == MediaPlaybackState::Playing || state == MediaPlaybackState::Buffering {
                         has_started = true;
-                    } else if has_started && (state == MediaPlaybackState::Paused || state == MediaPlaybackState::None) {
-                        // Playback naturally ended
+                    } else if has_started
+                        && (state == MediaPlaybackState::Paused || state == MediaPlaybackState::None)
+                    {
                         IS_PLAYING.store(false, Ordering::SeqCst);
                         if let Ok(mut guard) = ACTIVE_PLAYER.lock() {
                             *guard = None;
                         }
-                        let _ = fs::remove_file(&temp_path_clone);
-                        callback(false);
+                        let cb = ACTIVE_CALLBACK.lock().ok().and_then(|mut g| g.take());
+                        if let Some((active_slot, f)) = cb {
+                            f(active_slot, false);
+                        } else {
+                            on_state_changed(slot, false);
+                        }
                         break;
                     }
                 }
             } else {
+                // Playback session disappeared unexpectedly: clear UI state too
+                IS_PLAYING.store(false, Ordering::SeqCst);
+                if let Ok(mut guard) = ACTIVE_PLAYER.lock() {
+                    *guard = None;
+                }
+                let cb = ACTIVE_CALLBACK.lock().ok().and_then(|mut g| g.take());
+                if let Some((active_slot, f)) = cb {
+                    f(active_slot, false);
+                }
                 break;
             }
         }

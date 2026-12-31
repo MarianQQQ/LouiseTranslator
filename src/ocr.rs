@@ -5,8 +5,35 @@ use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    SRCCOPY,
 };
+
+struct CaptureGdi {
+    hdc_screen: HDC,
+    hdc_mem: HDC,
+    hbm: HBITMAP,
+    old_obj: HGDIOBJ,
+}
+
+impl Drop for CaptureGdi {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hdc_mem.is_invalid() && !self.old_obj.is_invalid() {
+                SelectObject(self.hdc_mem, self.old_obj);
+            }
+            if !self.hbm.is_invalid() {
+                let _ = DeleteObject(self.hbm.into());
+            }
+            if !self.hdc_mem.is_invalid() {
+                let _ = DeleteDC(self.hdc_mem);
+            }
+            if !self.hdc_screen.is_invalid() {
+                let _ = DeleteDC(self.hdc_screen);
+            }
+        }
+    }
+}
 
 /// Lists all supported OCR language tags installed on this Windows machine.
 #[allow(dead_code)]
@@ -54,8 +81,14 @@ pub fn capture_screen_region(x: i32, y: i32, width: u32, height: u32) -> Result<
         }
 
         let old_obj = SelectObject(hdc_mem, hbm.into());
+        let _gdi = CaptureGdi {
+            hdc_screen,
+            hdc_mem,
+            hbm,
+            old_obj,
+        };
 
-        let blt_res = BitBlt(
+        BitBlt(
             hdc_mem,
             0,
             0,
@@ -65,15 +98,8 @@ pub fn capture_screen_region(x: i32, y: i32, width: u32, height: u32) -> Result<
             x,
             y,
             SRCCOPY,
-        );
-
-        if let Err(e) = blt_res {
-            SelectObject(hdc_mem, old_obj);
-            let _ = DeleteObject(hbm.into());
-            let _ = DeleteDC(hdc_mem);
-            let _ = DeleteDC(hdc_screen);
-            return Err(format!("BitBlt failed: {}", e));
-        }
+        )
+        .map_err(|e| format!("BitBlt failed: {}", e))?;
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -101,11 +127,6 @@ pub fn capture_screen_region(x: i32, y: i32, width: u32, height: u32) -> Result<
             &mut bmi,
             DIB_RGB_COLORS,
         );
-
-        SelectObject(hdc_mem, old_obj);
-        let _ = DeleteObject(hbm.into());
-        let _ = DeleteDC(hdc_mem);
-        let _ = DeleteDC(hdc_screen);
 
         if scanlines == 0 {
             return Err("GetDIBits returned 0 scanlines".to_string());
@@ -482,6 +503,16 @@ fn clean_cyrillic_token(token: &str) -> String {
         .any(|&c| is_cyrillic_char(c) && c.is_lowercase());
 
     // 2. If word has lowercase Cyrillic letters, fix Russian-OCR-on-Ukrainian `Т` -> `ї` and `Е`/`Є`/`Э` -> `є`
+    // Guard against mixed abbreviations/acronyms (e.g. `веб-ТЕЦ`, `міні-ЕОМ`, `iТЕК`):
+    // only convert `Е`/`Є`/`Э` when lowercase Cyrillic clearly dominates or the letter stands between lowercase letters / at the end of a lowercase stem.
+    let lower_cyr_count = word
+        .iter()
+        .filter(|&&c| is_cyrillic_char(c) && c.is_lowercase())
+        .count();
+    let upper_cyr_count = word
+        .iter()
+        .filter(|&&c| is_cyrillic_char(c) && c.is_uppercase())
+        .count();
     if has_lower_cyr && word.len() >= 3 {
         // Trailing uppercase `Т` after a vowel in a lowercase word (`правоТ` -> `правої`)
         let last_idx = word.len() - 1;
@@ -493,18 +524,32 @@ fn clean_cyrillic_token(token: &str) -> String {
         // (`заморожуЕ` -> `заморожує`, `ЗатемнюЕ` -> `Затемнює`, `миттЄво` -> `миттєво`, `виреЄться` -> `виреється`)
         for i in 1..word.len() {
             if matches!(word[i], 'Е' | 'Є' | 'Э') {
-                word[i] = 'є';
+                let prev_is_lower_cyr = is_cyrillic_char(word[i - 1]) && word[i - 1].is_lowercase();
+                let next_is_upper_cyr = word
+                    .get(i + 1)
+                    .map(|&c| is_cyrillic_char(c) && c.is_uppercase())
+                    .unwrap_or(false);
+                // Leave abbreviations intact (e.g. `міні-ТЕЦ` or `ЕОМ`), but still normalize ransom-case words (`МОНіТоріВ`)
+                let looks_like_acronym_chunk =
+                    (next_is_upper_cyr && !prev_is_lower_cyr) || (upper_cyr_count > lower_cyr_count && next_is_upper_cyr);
+                if !looks_like_acronym_chunk && (prev_is_lower_cyr || upper_cyr_count <= lower_cyr_count) {
+                    word[i] = 'є';
+                }
             }
         }
     }
 
     // 3. Fix random mid-word OCR uppercase in Cyrillic words (`МОНіТоріВ` -> `моніторів`)
+    // Preserve hyphenated/brand uppercase acronyms where a lowercase prefix leads into an all-caps chunk (`міні-ТЕЦ`, `веб-ЕОМ`).
     let has_lower = word.iter().any(|c| c.is_lowercase());
     let has_upper_after_first = word.iter().skip(1).any(|c| c.is_uppercase());
     if has_lower && has_upper_after_first {
         let first_upper = word[0].is_uppercase();
         let second_upper = word.get(1).map(|c| c.is_uppercase()).unwrap_or(false);
-        if first_upper && !second_upper {
+        let has_hyphen_acronym = core.contains(&'-') && upper_cyr_count >= 2;
+        if has_hyphen_acronym {
+            // Keep acronym intact after hyphen
+        } else if first_upper && !second_upper {
             // Keep Titlecase (first letter uppercase, rest lowercase)
             for c in word.iter_mut().skip(1) {
                 for lc in c.to_lowercase() {
@@ -794,5 +839,13 @@ mod tests {
         assert_eq!(w2, 200 + 32);
         assert_eq!(h2, 100 + 32);
         assert_eq!(out2.len(), (w2 * h2 * 4) as usize);
+    }
+
+    #[test]
+    fn test_postprocess_preserves_hyphenated_acronyms() {
+        let raw = "міні-ТЕЦ і веб-ЕОМ";
+        let cleaned = postprocess_ocr_text(raw);
+        assert!(cleaned.contains("міні-ТЕЦ"), "got: {}", cleaned);
+        assert!(cleaned.contains("веб-ЕОМ"), "got: {}", cleaned);
     }
 }

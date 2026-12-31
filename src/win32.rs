@@ -1,33 +1,43 @@
-use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Duration;
 use arboard::Clipboard;
-use slint::ComponentHandle;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
+};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateRoundRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_C,
-    VK_CONTROL, VK_MENU,
+    VK_CONTROL, VK_MENU, VK_V,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, EnumWindows, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow,
-    GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    ShowWindow, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST,
     SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU,
 };
-use crate::AppWindow;
+
+const AUTOSTART_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_VALUE_NAME: &str = "Louise Translator";
+const DIAG_LOG_MAX_BYTES: u64 = 256 * 1024;
 
 pub static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 pub static CACHED_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -111,15 +121,15 @@ pub fn get_app_hwnd() -> HWND {
 }
 
 pub fn log_diag(msg: &str) {
-    use std::io::Write;
-    let path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.join("diag.log")))
-        .unwrap_or_else(|| std::path::PathBuf::from("diag.log"));
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(), msg);
-        let _ = f.flush();
-    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    crate::config::AppConfig::append_bounded_log(
+        "diag.log",
+        &format!("[{}] {}", ts, msg),
+        DIAG_LOG_MAX_BYTES,
+    );
 }
 
 pub fn cache_hwnd_from_window(w: &slint::Window) -> HWND {
@@ -187,6 +197,43 @@ pub fn update_taskbar_presence(hwnd: HWND, popup_mode: bool) {
     }
 }
 
+/// Rounds the borderless HWND natively via DWM on Windows 11 (anti-aliased 8 DIP corners + shadow),
+/// eliminating opaque black corner triangles; falls back to `SetWindowRgn` on Windows 10.
+pub fn apply_rounded_corners(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let dwm_res = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        if dwm_res.is_ok() {
+            // Suppress DWM's extra grey outline so only Slint's crisp #282828 border is visible.
+            let border_color: u32 = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_color as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            log_diag("apply_rounded_corners: DWM DWMWCP_ROUND applied");
+        } else {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
+                let _ = SetWindowRgn(hwnd, Some(rgn), true);
+                log_diag("apply_rounded_corners: Windows 10 SetWindowRgn fallback applied");
+            }
+        }
+    }
+}
+
 pub fn apply_window_styles(popup_mode: bool, always_on_top: bool) {
     POPUP_MODE.store(popup_mode, Ordering::Relaxed);
     ALWAYS_ON_TOP.store(always_on_top, Ordering::Relaxed);
@@ -198,6 +245,7 @@ pub fn apply_window_styles(popup_mode: bool, always_on_top: bool) {
             SetWindowLongW(hwnd, GWL_STYLE, style as i32);
 
             update_taskbar_presence(hwnd, popup_mode);
+            apply_rounded_corners(hwnd);
 
             let topmost = if always_on_top {
                 HWND_TOPMOST
@@ -228,48 +276,123 @@ pub fn is_window_shown() -> bool {
     WINDOW_SHOWN.load(Ordering::Relaxed)
 }
 
-pub fn show_app_window(app: &AppWindow) {
-    WINDOW_SHOWN.store(true, Ordering::Relaxed);
-    let _ = app.show();
-    let hwnd = get_app_hwnd();
+/// Computes the physical top-left `(x, y)` so the cursor lands inside the Source editor box,
+/// clamped to the active monitor's work area and scaled by the window's DPI factor.
+pub fn compute_cursor_window_pos(w: &slint::Window) -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let scale = w.scale_factor().max(1.0);
+        let win_w = (500.0 * scale).round() as i32;
+        let win_h = (540.0 * scale).round() as i32;
+        let input_center_x = (250.0 * scale).round() as i32;
+        let input_center_y = (200.0 * scale).round() as i32;
+
+        let mut x = pt.x - input_center_x;
+        let mut y = pt.y - input_center_y;
+
+        let hmonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: Default::default(),
+            rcWork: Default::default(),
+            dwFlags: 0,
+        };
+
+        if GetMonitorInfoW(hmonitor, &mut mi).as_bool() {
+            let margin = (10.0 * scale).round() as i32;
+            let min_x = mi.rcWork.left + margin;
+            let max_x = (mi.rcWork.right - win_w - margin).max(min_x);
+            let min_y = mi.rcWork.top + margin;
+            let max_y = (mi.rcWork.bottom - win_h - margin).max(min_y);
+
+            x = x.clamp(min_x, max_x);
+            y = y.clamp(min_y, max_y);
+        } else {
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            x = x.clamp(10, (screen_w - win_w - 10).max(10));
+            y = y.clamp(10, (screen_h - win_h - 10).max(10));
+        }
+
+        Some((x, y))
+    }
+}
+
+/// Atomically positions the window (synchronously on the Win32 HWND while still hidden)
+/// before calling `w.show()`, preventing the 1-frame flash/teleport at the previous coordinates.
+pub fn show_app_window_at(w: &slint::Window, target: Option<(i32, i32)>) {
+    let pos = target.or_else(|| compute_cursor_window_pos(w));
     let on_top = ALWAYS_ON_TOP.load(Ordering::Relaxed);
+    let topmost = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+
+    if let Some((x, y)) = pos {
+        w.set_position(slint::PhysicalPosition::new(x, y));
+    }
+
+    let raw_hwnd = CACHED_HWND.load(Ordering::Relaxed);
+    if raw_hwnd != 0 {
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        apply_rounded_corners(hwnd);
+        unsafe {
+            let (px, py, flags) = if let Some((x, y)) = pos {
+                (x, y, SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            } else {
+                (0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            };
+            let _ = SetWindowPos(hwnd, Some(topmost), px, py, 0, 0, flags);
+        }
+    }
+
+    WINDOW_SHOWN.store(true, Ordering::Relaxed);
+    let _ = w.show();
+    let hwnd = cache_hwnd_from_window(w);
 
     if !hwnd.0.is_null() {
+        if raw_hwnd == 0 {
+            apply_rounded_corners(hwnd);
+        }
         unsafe {
-            let topmost = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            let _ = SetWindowPos(
-                hwnd,
-                Some(topmost),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+            let (px, py, flags) = if raw_hwnd == 0 {
+                if let Some((x, y)) = pos {
+                    (x, y, SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+                } else {
+                    (0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+                }
+            } else {
+                (0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            };
+            let _ = SetWindowPos(hwnd, Some(topmost), px, py, 0, 0, flags);
             let _ = SetForegroundWindow(hwnd);
         }
     }
 }
 
-pub fn hide_app_window(app: &AppWindow) {
+pub fn show_app_window_at_cursor(w: &slint::Window) {
+    show_app_window_at(w, None);
+}
+
+pub fn hide_app_window(w: &slint::Window) {
     WINDOW_SHOWN.store(false, Ordering::Relaxed);
-    let hwnd = cache_hwnd_from_window(app.window());
+    let hwnd = cache_hwnd_from_window(w);
     if !hwnd.0.is_null() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
-    let _ = app.hide();
+    let _ = w.hide();
 }
 
 /// Immediately moves the translator window off-screen (-32000, -32000) and hides it,
 /// completely bypassing Windows DWM's ~200ms fade-out animation so screen capture never sees a ghost window.
 /// Returns the previous physical `(x, y)` position so it can be restored if snipping is cancelled.
-pub fn hide_app_window_for_snip(app: &AppWindow) -> (i32, i32) {
-    let pos = app.window().position();
+pub fn hide_app_window_for_snip(w: &slint::Window) -> (i32, i32) {
+    let pos = w.position();
     let prev_pos = (pos.x, pos.y);
     WINDOW_SHOWN.store(false, Ordering::Relaxed);
-    let hwnd = cache_hwnd_from_window(app.window());
+    let hwnd = cache_hwnd_from_window(w);
     if !hwnd.0.is_null() {
         unsafe {
             let _ = SetWindowPos(
@@ -284,106 +407,146 @@ pub fn hide_app_window_for_snip(app: &AppWindow) -> (i32, i32) {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
-    let _ = app.hide();
+    let _ = w.hide();
     prev_pos
 }
 
-// Positions the window so mouse cursor is centered on the SOURCE text input box
-pub fn position_window_at_cursor(app: &AppWindow) {
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Adds or removes the application from Windows Startup (`HKCU\...\Run`) via native Win32 Registry API.
+pub fn set_autostart(enable: bool) -> bool {
+    let subkey = to_wide_null(AUTOSTART_SUBKEY);
+    let value_name = to_wide_null(AUTOSTART_VALUE_NAME);
+    let mut hkey = HKEY::default();
+
     unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut pt).is_ok() {
-            let win_w = 500;
-            let win_h = 540;
-
-            // Center of the input field inside the window (500x540):
-            // X center = 250px (half of 500px width)
-            // Y center = padding (10) + header (32) + spacing (6) + selector (38) + spacing (6) + source_label (16) + spacing (4) + (box_height 174 / 2) = 199px ≈ 200px
-            let input_center_x = 250;
-            let input_center_y = 200;
-
-            let mut x = pt.x - input_center_x;
-            let mut y = pt.y - input_center_y;
-
-            let hmonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                rcMonitor: Default::default(),
-                rcWork: Default::default(),
-                dwFlags: 0,
+        if enable {
+            let exe_path = match std::env::current_exe() {
+                Ok(p) => p.to_string_lossy().to_string(),
+                Err(_) => return false,
             };
+            let val = format!("\"{}\" --autostart", exe_path);
+            let wide_val = to_wide_null(&val);
+            let bytes = std::slice::from_raw_parts(
+                wide_val.as_ptr() as *const u8,
+                wide_val.len() * std::mem::size_of::<u16>(),
+            );
 
-            if GetMonitorInfoW(hmonitor, &mut mi).as_bool() {
-                let margin = 10;
-                let min_x = mi.rcWork.left + margin;
-                let max_x = (mi.rcWork.right - win_w - margin).max(min_x);
-                let min_y = mi.rcWork.top + margin;
-                let max_y = (mi.rcWork.bottom - win_h - margin).max(min_y);
-
-                x = x.clamp(min_x, max_x);
-                y = y.clamp(min_y, max_y);
-            } else {
-                let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                let screen_h = GetSystemMetrics(SM_CYSCREEN);
-                x = x.clamp(10, (screen_w - win_w - 10).max(10));
-                y = y.clamp(10, (screen_h - win_h - 10).max(10));
+            let open_res = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if open_res.is_err() {
+                return false;
             }
-
-            app.window().set_position(slint::PhysicalPosition::new(x, y));
+            let set_res = RegSetValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            );
+            let _ = RegCloseKey(hkey);
+            set_res.is_ok()
+        } else {
+            let open_res = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            );
+            if open_res.is_err() {
+                return true;
+            }
+            let del_res = RegDeleteValueW(hkey, PCWSTR(value_name.as_ptr()));
+            let _ = RegCloseKey(hkey);
+            del_res.is_ok()
         }
     }
 }
 
-// Adds or removes the application from Windows Startup (HKCU\...\Run)
-pub fn set_autostart(enable: bool) -> bool {
-    let exe_path = match std::env::current_exe() {
-        Ok(p) => p.to_string_lossy().to_string(),
-        Err(_) => return false,
-    };
-    if enable {
-        let val = format!("\"{}\" --autostart", exe_path);
-        let status = std::process::Command::new("reg")
-            .args(&[
-                "add",
-                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                "/v",
-                "Louise Translator",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &val,
-                "/f",
-            ])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .status();
-        status.map(|s| s.success()).unwrap_or(false)
-    } else {
-        let status = std::process::Command::new("reg")
-            .args(&[
-                "delete",
-                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                "/v",
-                "Louise Translator",
-                "/f",
-            ])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .status();
-        status.map(|s| s.success()).unwrap_or(false)
+/// Checks if autostart is enabled in the registry via native Win32 Registry API.
+pub fn is_autostart_enabled() -> bool {
+    let subkey = to_wide_null(AUTOSTART_SUBKEY);
+    let value_name = to_wide_null(AUTOSTART_VALUE_NAME);
+    let mut hkey = HKEY::default();
+
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let query_res = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+        );
+        let _ = RegCloseKey(hkey);
+        query_res.is_ok()
     }
 }
 
-// Checks if autostart is enabled in the registry
-pub fn is_autostart_enabled() -> bool {
-    let output = std::process::Command::new("reg")
-        .args(&[
-            "query",
-            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-            "/v",
-            "Louise Translator",
-        ])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output();
-    output.map(|o| o.status.success()).unwrap_or(false)
+/// Sends a neutral Ctrl tap to prevent Chromium/Electron browsers from focusing the Alt menu bar.
+pub fn send_cancel_alt_menu() {
+    let cancel_menu = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_CONTROL,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_CONTROL,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&cancel_menu, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Focuses the previous window and simulates Ctrl+V on a background thread so Slint UI never stalls.
+pub fn paste_to_window_async(raw_hwnd: isize) {
+    std::thread::spawn(move || unsafe {
+        let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+        let _ = SetForegroundWindow(hwnd);
+        std::thread::sleep(Duration::from_millis(50));
+        simulate_ctrl_key(VK_V);
+    });
 }
 
 // Safe key press emulation via Win32 SendInput
@@ -469,33 +632,7 @@ pub unsafe fn simulate_ctrl_key(key: windows::Win32::UI::Input::KeyboardAndMouse
 pub fn capture_selected_text() -> String {
     unsafe {
         // Prevent triggering the Alt menu bar in Chrome/browsers
-        let cancel_menu = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_CONTROL,
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_CONTROL,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-        let _ = SendInput(&cancel_menu, std::mem::size_of::<INPUT>() as i32);
+        send_cancel_alt_menu();
         std::thread::sleep(Duration::from_millis(35));
 
         let mut clip = match Clipboard::new() {
